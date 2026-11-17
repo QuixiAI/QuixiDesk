@@ -1470,6 +1470,10 @@ impl ProviderManager {
         }
 
         let latency_ms = start.elapsed().as_millis() as u64;
+        self.oauth_diagnostic(provider_id, 0, "provider_connection_test", json!({
+            "ok": ok, "durationMs": latency_ms,
+            "scope": "provider_connection_test_not_model_inference",
+        }));
         {
             let mut st = self.state.write();
             let mut selected = None;
@@ -1572,6 +1576,55 @@ impl ProviderManager {
         })
     }
 
+    /// Only callers' fixed labels, booleans and numeric metadata belong here; never
+    /// pass request URLs, reqwest error strings, OAuth codes, or response bodies.
+    fn oauth_diagnostic(&self, provider: &str, attempt: u64, stage: &str, details: Value) {
+        // Provider IDs originate in an HTTP request; don't echo arbitrary input.
+        let provider = match provider { "xai" => "xai", "openai" => "openai", _ => "other" };
+        tracing::info!(provider, attempt, stage, details = %details, "OAuth diagnostic");
+        if let Some(dir) = self.config_path.parent() {
+            append_provider_diagnostic(dir, json!({
+                "event": "oauth", "provider": provider, "attempt": attempt,
+                "stage": stage, "details": details,
+            }));
+        }
+    }
+
+    fn oauth_json(&self, attempt: u64, stage: &str, request: reqwest::blocking::RequestBuilder) -> Option<Value> {
+        let started = Instant::now();
+        let response = match request.send() {
+            Ok(response) => response,
+            Err(error) => {
+                let category = if error.is_timeout() { "timeout" }
+                    else if error.is_connect() { "connect" } else { "transport" };
+                self.oauth_diagnostic("xai", attempt, stage, json!({
+                    "outcome": category, "durationMs": started.elapsed().as_millis() as u64,
+                }));
+                return None;
+            }
+        };
+        let status = response.status();
+        let parsed = response.json::<Value>();
+        // OAuth error descriptions can echo codes/tokens. Retain only known codes.
+        let oauth_error = match parsed.as_ref().ok().and_then(|v| v.get("error")).and_then(Value::as_str) {
+            Some(code @ ("authorization_pending" | "slow_down" | "access_denied" |
+                "expired_token" | "invalid_grant" | "invalid_client" | "invalid_request" |
+                "unsupported_grant_type" | "invalid_scope" | "server_error" |
+                "temporarily_unavailable")) => Some(code),
+            Some(_) => Some("unrecognized"), None => None,
+        };
+        self.oauth_diagnostic("xai", attempt, stage, json!({
+            "outcome": if !status.is_success() { "http_error" }
+                else if parsed.is_err() { "invalid_json" }
+                else if oauth_error.is_some() { "oauth_error" } else { "response_received" },
+            "httpStatus": status.as_u16(), "oauthError": oauth_error, "jsonValid": parsed.is_ok(),
+            "durationMs": started.elapsed().as_millis() as u64,
+        }));
+        // Preserve the existing initiation/polling behavior; this change observes it.
+        if stage == "token_poll" && !status.is_success() { return None; }
+        parsed.ok()
+    }
+
     fn generate_pkce() -> (String, String, String) {
         let raw_bytes = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let verifier = URL_SAFE_NO_PAD.encode(raw_bytes.as_bytes());
@@ -1605,6 +1658,10 @@ impl ProviderManager {
             .ok();
 
         if provider_id == "xai" {
+            self.oauth_diagnostic("xai", now_ms, "start", json!({
+                "clientReady": client.is_some(), "openBrowserRequested": open_browser,
+            }));
+            let mut device_response_valid = false;
             // xAI Grok RFC 8628 Device Flow (from HexisPro core/auth/xai_oauth.py)
             let mut verification_url = "https://accounts.x.ai/device".to_string();
             let mut user_code = format!(
@@ -1616,25 +1673,32 @@ impl ProviderManager {
             let mut token_endpoint = "https://auth.x.ai/oauth/token".to_string();
 
             if let Some(ref http) = client {
-                if let Ok(disc_resp) = http.get(XAI_OAUTH_DISCOVERY_URL).send() {
-                    if let Ok(disc) = disc_resp.json::<Value>() {
+                if let Some(disc) = self.oauth_json(now_ms, "discovery", http.get(XAI_OAUTH_DISCOVERY_URL)) {
+                    {
                         let dev_ep = disc
                             .get("device_authorization_endpoint")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        self.oauth_diagnostic("xai", now_ms, "discovery_fields", json!({
+                            "deviceEndpointPresent": !dev_ep.is_empty(),
+                            "tokenEndpointPresent": disc.get("token_endpoint").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                        }));
                         if let Some(tok_ep) = disc.get("token_endpoint").and_then(|v| v.as_str()) {
                             token_endpoint = tok_ep.to_string();
                         }
                         if !dev_ep.is_empty() {
-                            if let Ok(code_resp) = http
+                            if let Some(code_json) = self.oauth_json(now_ms, "device_authorization", http
                                 .post(dev_ep)
                                 .form(&[
                                     ("client_id", XAI_OAUTH_CLIENT_ID),
                                     ("scope", XAI_OAUTH_SCOPE),
                                 ])
-                                .send()
-                            {
-                                if let Ok(code_json) = code_resp.json::<Value>() {
+                            ) {
+                                {
+                                    device_response_valid = ["user_code", "device_code"].iter().all(|key|
+                                        code_json.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+                                        && code_json.get("verification_uri_complete").or_else(|| code_json.get("verification_uri"))
+                                            .and_then(Value::as_str).is_some_and(|s| !s.is_empty());
                                     if let Some(uc) =
                                         code_json.get("user_code").and_then(|v| v.as_str())
                                     {
@@ -1659,6 +1723,10 @@ impl ProviderManager {
                 }
             }
 
+            self.oauth_diagnostic("xai", now_ms, "initiation_result", json!({
+                "deviceResponseValid": device_response_valid,
+                "mayUseLocalFallbackCodes": !device_response_valid,
+            }));
             let session = PendingOAuthSession {
                 provider_id: "xai".to_string(),
                 pkce_verifier: verifier,
@@ -1676,9 +1744,10 @@ impl ProviderManager {
                 .insert("xai".to_string(), session);
 
             if open_browser && std::env::var("QUIXI_E2E_TEST").is_err() {
-                let _ = std::process::Command::new("open")
+                let spawned = std::process::Command::new("open")
                     .arg(&verification_url)
-                    .spawn();
+                    .spawn().is_ok();
+                self.oauth_diagnostic("xai", now_ms, "browser_launch", json!({"processSpawned": spawned}));
             }
 
             return json!({
@@ -1783,6 +1852,14 @@ impl ProviderManager {
             .build()
             .ok();
 
+        let attempt = pending.as_ref().map(|s| s.created_at_ms).unwrap_or(0);
+        self.oauth_diagnostic(provider_id, attempt, "poll", json!({
+            "sessionPresent": pending.is_some(), "clientReady": client.is_some(),
+            "sessionAgeMs": pending.as_ref().map(|s| {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                now.saturating_sub(s.created_at_ms)
+            }),
+        }));
         let mut token_acquired: Option<(String, String, String)> = None;
 
         if let Some(ref sess) = pending {
@@ -1891,32 +1968,21 @@ impl ProviderManager {
                 }
             } else if provider_id == "xai" {
                 if let Some(ref http) = client {
-                    if let Ok(resp) = http
+                    if let Some(tok_json) = self.oauth_json(sess.created_at_ms, "token_poll", http
                         .post(&sess.token_endpoint)
                         .form(&[
                             ("grant_type", XAI_DEVICE_GRANT_TYPE),
                             ("client_id", XAI_OAUTH_CLIENT_ID),
                             ("device_code", sess.device_id.as_str()),
-                        ])
-                        .send()
+                        ]))
                     {
-                        if resp.status().is_success() {
-                            if let Ok(tok_json) = resp.json::<Value>() {
-                                if let Some(acc) =
-                                    tok_json.get("access_token").and_then(|v| v.as_str())
-                                {
-                                    let refr = tok_json
-                                        .get("refresh_token")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    token_acquired = Some((
-                                        acc.to_string(),
-                                        refr,
-                                        "SuperGrok / X Account (OAuth)".to_string(),
-                                    ));
-                                }
-                            }
+                        self.oauth_diagnostic("xai", sess.created_at_ms, "token_response", json!({
+                            "accessTokenPresent": tok_json.get("access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                            "refreshTokenPresent": tok_json.get("refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                        }));
+                        if let Some(acc) = tok_json.get("access_token").and_then(Value::as_str) {
+                            let refr = tok_json.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
+                            token_acquired = Some((acc.to_string(), refr, "SuperGrok / X Account (OAuth)".to_string()));
                         }
                     }
                 }
@@ -2036,6 +2102,25 @@ impl ProviderManager {
             }
             drop(st);
             self.persist();
+            // Verify the token survived encryption and disk persistence without
+            // ever recording the token or a vault/filesystem error string.
+            let read_back_verified = fs::read(&self.config_path).ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|document| crate::credentials::open(&self.config_path, document).ok())
+                .and_then(|document| document.get("providers").and_then(Value::as_array).cloned())
+                .is_some_and(|providers| providers.iter().any(|entry|
+                    entry.get("id").and_then(Value::as_str) == Some(provider_id)
+                    && entry.get("oauthAccessToken").and_then(Value::as_str) == Some(access.as_str())
+                    && !access.is_empty()));
+            self.oauth_diagnostic(provider_id, attempt, "credential_persistence", json!({
+                "outcome": if self.credential_load_failed { "skipped_load_failed" }
+                    else if self.credential_error.read().is_some() { "failed" }
+                    else if !read_back_verified { "read_back_failed" } else { "saved" },
+                "readBackVerified": read_back_verified,
+            }));
+            self.oauth_diagnostic(provider_id, attempt, "authorized", json!({
+                "tokenReceived": true, "apiAuthenticationVerified": false,
+            }));
 
             return json!({
                 "status": "authorized",
@@ -2045,6 +2130,7 @@ impl ProviderManager {
             });
         }
 
+        self.oauth_diagnostic(provider_id, attempt, "poll_result", json!({"outcome": "pending"}));
         json!({
             "status": "pending",
             "providerId": provider_id,
@@ -3394,6 +3480,10 @@ const MAX_PROVIDER_DIAG_BYTES: u64 = 5 * 1024 * 1024;
 #[cfg(test)]
 #[path = "providers_xai_tests.rs"]
 mod xai_tests;
+
+#[cfg(test)]
+#[path = "providers_oauth_tests.rs"]
+mod oauth_tests;
 
 pub fn redact_diagnostic_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(4096));
