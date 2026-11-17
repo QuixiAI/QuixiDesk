@@ -3260,6 +3260,24 @@ impl ProviderManager {
         if !matches!(api_format.as_str(), "openai" | "google") {
             return Some(tool_failure(format!("Tool calling is not supported for provider format {api_format}"), &provider_name, &model_id));
         }
+        // Returning None invokes a text-only fallback that misreports images as
+        // unsupported. Authentication failures must remain provider errors.
+        if provider_id == "xai" {
+            if credential.trim().is_empty() || credential.starts_with("oauth_") {
+                return Some(tool_failure(
+                    "Grok authentication is missing or invalid. Reconnect Grok in Settings → Providers, or enter an xAI API key. Your message and images are preserved.".into(),
+                    &provider_name,
+                    &model_id,
+                ));
+            }
+            if base_url.is_empty() {
+                return Some(tool_failure(
+                    "Grok has no API endpoint configured. Set its base URL in Settings → Providers. Your message and images are preserved.".into(),
+                    &provider_name,
+                    &model_id,
+                ));
+            }
+        }
         if base_url.is_empty()
             || credential.starts_with("oauth_")
             || (credential.is_empty() && auth_mode != "local" && provider_id != "custom")
@@ -3372,6 +3390,10 @@ impl ProviderManager {
 }
 
 const MAX_PROVIDER_DIAG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[cfg(test)]
+#[path = "providers_xai_tests.rs"]
+mod xai_tests;
 
 pub fn redact_diagnostic_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(4096));
