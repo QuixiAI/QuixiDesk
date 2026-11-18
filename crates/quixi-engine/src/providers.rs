@@ -1082,6 +1082,12 @@ impl ProviderManager {
                     if let Some(oa) = saved_p.get("oauthAccessToken").and_then(|v| v.as_str()) {
                         entry.oauth_access_token = oa.to_string();
                     }
+                    if entry.supports_oauth && entry.auth_mode == "oauth"
+                        && entry.oauth_access_token.is_empty() && !entry.api_key_raw.is_empty()
+                    {
+                        // Older versions saved a key without changing the default OAuth mode.
+                        entry.auth_mode = "api_key".into();
+                    }
                     if let Some(or_tok) = saved_p.get("oauthRefreshToken").and_then(|v| v.as_str()) {
                         entry.oauth_refresh_token = or_tok.to_string();
                     }
@@ -1234,71 +1240,87 @@ impl ProviderManager {
             "subagentProvider": subagent_provider,
             "subagentModel": subagent_model,
             "subagentModelUserSelected": st.subagent_model_user_selected,
-            "providers": st.providers,
+            "providers": st.providers.iter().map(|provider| {
+                let mut public = json!(provider);
+                public["hasApiKey"] = json!(!provider.api_key_raw.is_empty());
+                public
+            }).collect::<Vec<_>>(),
         })
     }
 
     pub fn save_provider(&self, body: &Value) -> Value {
-        if self.credential_load_failed {return json!({"error":"Unlock the system credential store and restart QuixiDesk. Existing credentials were preserved."});}
+        if self.credential_load_failed {
+            return json!({"error":"Unlock the system credential store and restart QuixiDesk. Existing credentials were preserved."});
+        }
         let provider_id = body
             .get("providerId")
             .or_else(|| body.get("id"))
             .and_then(|v| v.as_str())
             .unwrap_or("openrouter");
 
-        let mut st = self.state.write();
-        let Some(existing) = st.providers.iter().find(|p| p.id == provider_id) else {
+        let Some(previous) = self
+            .state
+            .read()
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+        else {
             return json!({"error":"Unknown provider."});
         };
         for key in ["selectedModel", "customModel"] {
             if let Some(value) = body.get(key) {
-                if !value.as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)) {
+                if !value
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+                {
                     return json!({"error":"Enter a nonempty model ID without control characters."});
                 }
             }
         }
-        if matches!(provider_id, "custom" | "deepseek") && body.get("apiFormat").is_some() {
-            let format = body.get("apiFormat").and_then(Value::as_str).unwrap_or(&existing.api_format);
-            if !matches!(format, "openai" | "anthropic") {
-                return json!({"error":"Select a supported API format."});
+        if provider_id == "custom"
+            && !previous.configured
+            && ["baseUrl", "apiFormat"]
+                .iter()
+                .any(|key| body.get(*key).is_none())
+        {
+            return json!({"error":"Configure the endpoint before adding models."});
+        }
+        let candidate = match Self::connection_settings(previous.clone(), body) {
+            Ok(candidate) => candidate,
+            Err(error) => return json!({"error":error}),
+        };
+        let changed = !Self::same_connection(&candidate, &previous);
+        let discovery = body["refreshModels"]
+            .as_bool()
+            .unwrap_or(false)
+            .then(|| self.probe_connection(&candidate));
+        if let Some(result) = &discovery {
+            if result["credentialsRejected"] == true {
+                return json!({"error": result["message"]});
             }
         }
-        if provider_id == "custom" {
-            let url = body.get("baseUrl").and_then(Value::as_str).unwrap_or(&existing.base_url).trim();
-            let valid_url = reqwest::Url::parse(url).ok().is_some_and(|u|
-                matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
-                && u.username().is_empty() && u.password().is_none());
-            if !valid_url { return json!({"error":"Enter a valid HTTP or HTTPS endpoint URL."}); }
-            if !existing.configured && ["baseUrl", "apiFormat"].iter().any(|key| body.get(*key).is_none()) {
-                return json!({"error":"Configure the endpoint before adding models."});
-            }
+        let _writer = self.persist_lock.lock();
+        let mut current = self.state.write();
+        let mut st = current.clone();
+        let index = st
+            .providers
+            .iter()
+            .position(|p| p.id == provider_id)
+            .unwrap();
+        let entry = &mut st.providers[index];
+        if entry.configured != previous.configured || !Self::same_connection(entry, &previous) {
+            return json!({"error":"Provider settings changed while checking the connection. Try again."});
         }
-        let mut updated_model = String::new();
-        let mut found = false;
-
-        if let Some(entry) = st.providers.iter_mut().find(|p| p.id == provider_id) {
-            found = true;
-            if let Some(api_key) = body.get("apiKey").and_then(|v| v.as_str()) {
-                let trimmed = api_key.trim();
-                if !trimmed.is_empty() && !trimmed.contains("••••") {
-                    entry.api_key_raw = trimmed.to_string();
-                    entry.api_key_masked = Self::mask_secret(trimmed);
-                }
-            }
-            if let Some(base_url) = body.get("baseUrl").and_then(|v| v.as_str()) {
-                if !base_url.trim().is_empty() {
-                    entry.base_url = base_url.trim().trim_end_matches('/').to_string();
-                }
-            }
-            if let Some(api_format) = body.get("apiFormat").and_then(|v| v.as_str()) {
-                if !api_format.trim().is_empty() {
-                    entry.api_format = api_format.trim().to_string();
-                }
-            }
-            if let Some(auth_mode) = body.get("authMode").and_then(|v| v.as_str()) {
-                if !auth_mode.trim().is_empty() {
-                    entry.auth_mode = auth_mode.trim().to_string();
-                }
+        let updated_model = {
+            entry.api_key_raw = candidate.api_key_raw;
+            entry.api_key_masked = candidate.api_key_masked;
+            entry.auth_mode = candidate.auth_mode;
+            entry.base_url = candidate.base_url;
+            entry.api_format = candidate.api_format;
+            if changed {
+                entry.last_tested_ok = None;
+                entry.last_latency_ms = None;
             }
             if let Some(cw) = body.get("contextWindow").and_then(|v| v.as_u64()) {
                 if cw >= 1024 {
@@ -1312,12 +1334,15 @@ impl ProviderManager {
                         entry.custom_models.push(cm.to_string());
                     }
                     if !entry.models.iter().any(|m| m.id == cm) {
-                        entry.models.insert(
-                            0,
-                            Self::model(cm, cm, entry.context_window, true, true),
-                        );
+                        entry
+                            .models
+                            .insert(0, Self::model(cm, cm, entry.context_window, true, true));
                     }
-                    if body.get("selectCustomModel").and_then(Value::as_bool).unwrap_or(true) {
+                    if body
+                        .get("selectCustomModel")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                    {
                         entry.selected_model = cm.to_string();
                     }
                 }
@@ -1326,49 +1351,49 @@ impl ProviderManager {
                 let sm = sel_model.trim();
                 if !sm.is_empty() {
                     if !entry.models.iter().any(|m| m.id == sm) {
-                        if matches!(provider_id, "custom" | "openrouter") && !entry.custom_models.iter().any(|id| id == sm) {
+                        if matches!(provider_id, "custom" | "openrouter")
+                            && !entry.custom_models.iter().any(|id| id == sm)
+                        {
                             entry.custom_models.push(sm.to_string());
                         }
-                        entry.models.insert(
-                            0,
-                            Self::model(sm, sm, entry.context_window, true, true),
-                        );
+                        entry
+                            .models
+                            .insert(0, Self::model(sm, sm, entry.context_window, true, true));
                     }
                     entry.selected_model = sm.to_string();
                 }
             }
             entry.configured = true;
-            updated_model = entry.selected_model.clone();
-        }
-
-        if found {
-            if body
-                .get("setAsActive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-            {
-                st.active_provider = provider_id.to_string();
-                st.active_model = updated_model;
+            if let Some(discovery) = &discovery {
+                Self::apply_connection_result(entry, discovery);
             }
-            if body
-                .get("completeOnboarding")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                st.onboarding_completed = true;
-            }
+            Self::ensure_available_model(entry);
+            entry.selected_model.clone()
+        };
+        if body["setAsActive"].as_bool().unwrap_or(true) {
+            st.active_provider = provider_id.into();
         }
-        drop(st);
-        self.persist();
-        if let Some(error)=self.credential_error.read().clone(){return json!({"error":format!("Provider is available for this session, but credentials were not saved: {error}")});}
+        if st.active_provider == provider_id {
+            st.active_model = updated_model;
+        }
+        if body["completeOnboarding"].as_bool().unwrap_or(false) {
+            st.onboarding_completed = true;
+        }
+        if let Err(error) = self.write_state(&st) {
+            *self.credential_error.write() = Some(error);
+            return json!({"error":"Provider settings could not be saved. Existing settings were kept."});
+        }
+        *self.credential_error.write() = None;
+        *current = st;
+        drop(current);
+        drop(_writer);
 
-        let discovery = body.get("refreshModels").and_then(Value::as_bool).unwrap_or(false)
-            .then(|| self.test_provider(&json!({"providerId":provider_id})));
         let mut result = self.get_public_state();
-        if let Some(discovery) = discovery { result["modelDiscovery"] = discovery; }
+        if let Some(discovery) = discovery {
+            result["modelDiscovery"] = discovery;
+        }
         result
     }
-
     pub fn remove_provider(&self, body: &Value) -> Value {
         let provider_id = body
             .get("providerId")
@@ -1483,66 +1508,160 @@ impl ProviderManager {
         self.get_public_state()
     }
 
-    pub fn test_provider(&self, body: &Value) -> Value {
-        let provider_id = body
-            .get("providerId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("openrouter");
-        let supplied_key = body
-            .get("apiKey")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let supplied_url = body
-            .get("baseUrl")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+    fn same_connection(a: &ProviderEntry, b: &ProviderEntry) -> bool {
+        a.base_url == b.base_url
+            && a.api_format == b.api_format
+            && a.auth_mode == b.auth_mode
+            && a.api_key_raw == b.api_key_raw
+            && a.oauth_access_token == b.oauth_access_token
+    }
 
-        let (base_url, api_key, api_format) = {
-            let st = self.state.read();
-            if let Some(entry) = st.providers.iter().find(|p| p.id == provider_id) {
-                let url = if !supplied_url.is_empty() {
-                    supplied_url.trim_end_matches('/').to_string()
-                } else {
-                    entry.base_url.trim_end_matches('/').to_string()
-                };
-                let key = if !supplied_key.is_empty() && !supplied_key.contains("••••") {
-                    supplied_key.to_string()
-                } else if !entry.oauth_access_token.is_empty() {
-                    entry.oauth_access_token.clone()
-                } else {
-                    entry.api_key_raw.clone()
-                };
-                (
-                    url,
-                    key,
-                    body.get("apiFormat").and_then(Value::as_str).unwrap_or(&entry.api_format).to_string(),
-                )
-            } else {
-                (
-                    supplied_url.to_string(),
-                    supplied_key.to_string(),
-                    "openai".to_string(),
-                )
+    fn connection_settings(
+        mut entry: ProviderEntry,
+        body: &Value,
+    ) -> Result<ProviderEntry, &'static str> {
+        let key = body["apiKey"].as_str().unwrap_or("").trim();
+        let supplied_key = !key.is_empty();
+        if supplied_key {
+            if !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("Enter an API key without spaces or control characters.");
             }
+            entry.api_key_raw = key.into();
+        }
+        let default_mode = if entry.category == "local" {
+            "local"
+        } else if entry.id == "custom" {
+            "custom"
+        } else {
+            "api_key"
         };
+        let mode = body["authMode"].as_str().unwrap_or(if supplied_key {
+            default_mode
+        } else {
+            &entry.auth_mode
+        });
+        if mode != default_mode && !(mode == "oauth" && entry.supports_oauth) {
+            return Err("Select a supported authentication method.");
+        }
+        entry.auth_mode = mode.into();
+        if let Some(url) = body.get("baseUrl") {
+            entry.base_url = url
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+        }
+        if entry.id == "xai"
+            && entry.auth_mode == "oauth"
+            && body.get("baseUrl").is_some()
+            && entry.base_url != "https://api.x.ai/v1"
+        {
+            return Err("Use an API key to connect to an alternate endpoint.");
+        }
+        if !reqwest::Url::parse(&entry.base_url).ok().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+        }) {
+            return Err(
+                "Enter an HTTP or HTTPS endpoint URL without credentials, a query, or a fragment.",
+            );
+        }
+        if let Some(format) = body.get("apiFormat") {
+            let format = format.as_str().unwrap_or("");
+            if !matches!(format, "openai" | "anthropic")
+                || (!matches!(entry.id.as_str(), "custom" | "deepseek")
+                    && format != entry.api_format)
+            {
+                return Err("Select a supported API format.");
+            }
+            entry.api_format = format.into();
+        }
+        if entry.auth_mode == "oauth" {
+            if entry.oauth_access_token.is_empty() {
+                return Err("Sign in to the provider account first, or enter an API key instead.");
+            }
+        } else {
+            if entry.auth_mode == "api_key" && entry.api_key_raw.is_empty() {
+                return Err("Enter an API key for this provider.");
+            }
+            entry.api_key_masked = if entry.api_key_raw.is_empty() {
+                String::new()
+            } else {
+                Self::mask_secret(&entry.api_key_raw)
+            };
+        }
+        Ok(entry)
+    }
 
+    pub fn test_provider(&self, body: &Value) -> Value {
+        let provider_id = body["providerId"].as_str().unwrap_or("openrouter");
+        let Some(saved) = self
+            .state
+            .read()
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+        else {
+            return json!({"ok":false,"error":"Unknown provider."});
+        };
+        let settings = match Self::connection_settings(saved.clone(), body) {
+            Ok(settings) => settings,
+            Err(error) => return json!({"ok":false,"error":error}),
+        };
+        let result = self.probe_connection(&settings);
+        let draft = ["baseUrl", "apiFormat", "apiKey", "authMode"]
+            .iter()
+            .any(|key| body.get(key).is_some());
+        if !draft && saved.configured {
+            let mut state = self.state.write();
+            let entry = state
+                .providers
+                .iter_mut()
+                .find(|p| p.id == provider_id)
+                .unwrap();
+            if entry.configured && Self::same_connection(entry, &saved) {
+                Self::apply_connection_result(entry, &result);
+                Self::ensure_available_model(entry);
+                let selected = entry.selected_model.clone();
+                if state.active_provider == provider_id {
+                    state.active_model = selected;
+                }
+                drop(state);
+                self.persist();
+            }
+        }
+        result
+    }
+
+    fn probe_connection(&self, entry: &ProviderEntry) -> Value {
+        let provider_id = entry.id.as_str();
+        let api_key = if entry.auth_mode == "oauth" {
+            &entry.oauth_access_token
+        } else {
+            &entry.api_key_raw
+        };
+        let api_format = entry.api_format.as_str();
+        let base_url = entry.base_url.trim_end_matches('/');
         let start = Instant::now();
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
             .build();
 
         let mut ok = false;
-        let mut message = String::new();
+        let mut message = "Could not start the connection test.".to_string();
+        let mut credentials_rejected = false;
         let mut discovered_models: Vec<String> = Vec::new();
 
         if let Ok(http) = client {
-            if provider_id == "openai"
-                && !api_key.is_empty()
-                && Self::extract_chatgpt_account_id(&api_key).is_some()
-            {
-                let codex_models = Self::fetch_codex_models(&http, &api_key);
+            if provider_id == "openai" && entry.auth_mode == "oauth" {
+                let codex_models = Self::fetch_codex_models(&http, api_key);
                 if !codex_models.is_empty() {
                     ok = true;
                     discovered_models = codex_models;
@@ -1554,12 +1673,16 @@ impl ProviderManager {
                     message = "Could not verify the ChatGPT connection: no model catalog was returned. Try again or reconnect the account.".to_string();
                 }
             } else {
-                let models_url = format!("{}/models", base_url);
+                let models_url = if provider_id == "xai" && entry.auth_mode == "oauth" {
+                    "https://api.x.ai/v1/models".into()
+                } else {
+                    format!("{base_url}/models")
+                };
                 let mut req = http.get(&models_url);
                 if !api_key.is_empty() {
                     if api_format == "anthropic" {
                         req = req
-                            .header("x-api-key", &api_key)
+                            .header("x-api-key", api_key)
                             .header("anthropic-version", "2023-06-01");
                     } else {
                         req = req.header("Authorization", format!("Bearer {}", api_key));
@@ -1569,20 +1692,39 @@ impl ProviderManager {
                     Ok(resp) => {
                         let status = resp.status();
                         let catalog = resp.json::<Value>().ok();
-                        let advertised = catalog.as_ref().and_then(|j| j.get("data")).and_then(Value::as_array);
-                        let models_map = catalog.as_ref().and_then(|j| j.get("models")).and_then(Value::as_object);
+                        let advertised = catalog
+                            .as_ref()
+                            .and_then(|j| j.get("data"))
+                            .and_then(Value::as_array);
+                        let models_map = catalog
+                            .as_ref()
+                            .and_then(|j| j.get("models"))
+                            .and_then(Value::as_object);
                         if status.is_success() {
                             if let Some(arr) = advertised {
                                 for item in arr {
-                                    if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim)
-                                        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control)) {
-                                        if !discovered_models.iter().any(|known| known == id) { discovered_models.push(id.to_string()); }
+                                    if let Some(id) = item
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|id| {
+                                            !id.is_empty() && !id.chars().any(char::is_control)
+                                        })
+                                    {
+                                        if !discovered_models.iter().any(|known| known == id) {
+                                            discovered_models.push(id.to_string());
+                                        }
                                     }
                                 }
                             } else if let Some(map) = models_map {
                                 for (key, val) in map {
-                                    if val.is_object() && !key.trim().is_empty() && !key.chars().any(char::is_control) {
-                                        if !discovered_models.iter().any(|known| known == key) { discovered_models.push(key.clone()); }
+                                    if val.is_object()
+                                        && !key.trim().is_empty()
+                                        && !key.chars().any(char::is_control)
+                                    {
+                                        if !discovered_models.iter().any(|known| known == key) {
+                                            discovered_models.push(key.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1592,64 +1734,99 @@ impl ProviderManager {
                             } else if discovered_models.is_empty() {
                                 "Connected, but the provider advertised no models. You can add an unadvertised model in Choose model.".into()
                             } else {
-                                format!(
-                                    "Connected ({} models available)",
-                                    discovered_models.len()
-                                )
+                                format!("Connected ({} models available)", discovered_models.len())
                             };
                         } else {
-                            message = format!("HTTP {} from {}", status.as_u16(), models_url);
+                            credentials_rejected = matches!(status.as_u16(), 401 | 403);
+                            message = if credentials_rejected {
+                                if api_key.is_empty() {
+                                    "The endpoint requires credentials. Enter an API key and try again.".into()
+                                } else if entry.auth_mode == "oauth" {
+                                    format!("The endpoint denied account access (HTTP {}). Try signing in again.", status.as_u16())
+                                } else {
+                                    format!("The endpoint rejected the credential or denied model-catalog access (HTTP {}). Check the key and its permissions.", status.as_u16())
+                                }
+                            } else {
+                                format!("The model catalog returned HTTP {}.", status.as_u16())
+                            };
                         }
                     }
                     Err(err) => {
-                        message = format!("Connection failed: {}", err);
+                        message = if err.is_timeout() {
+                            "The model catalog request timed out."
+                        } else {
+                            "Could not reach the model catalog. Check the endpoint and try again."
+                        }
+                        .into();
                     }
                 }
             }
         }
 
         let latency_ms = start.elapsed().as_millis() as u64;
-        self.oauth_diagnostic(provider_id, 0, "provider_connection_test", json!({
-            "ok": ok, "durationMs": latency_ms,
-            "scope": "provider_connection_test_not_model_inference",
-        }));
-        {
-            let mut st = self.state.write();
-            let mut selected = None;
-            if let Some(entry) = st.providers.iter_mut().find(|p| p.id == provider_id) {
-                entry.last_tested_ok = Some(ok);
-                entry.last_latency_ms = Some(latency_ms);
-                for m_id in &discovered_models {
-                    if !entry.models.iter().any(|m| &m.id == m_id) {
-                        entry.models.push(Self::model(
-                            m_id,
-                            m_id,
-                            entry.context_window,
-                            true,
-                            true,
-                        ));
-                    }
-                }
-                if let Some(first) = discovered_models.first() {
-                    if !discovered_models.contains(&entry.selected_model) && !entry.custom_models.contains(&entry.selected_model) {
-                        entry.selected_model = first.clone();
-                    }
-                    selected = Some(entry.selected_model.clone());
-                }
-            }
-            if st.active_provider == provider_id { if let Some(selected) = selected { st.active_model = selected; } }
-        }
-        self.persist();
-
+        self.oauth_diagnostic(
+            provider_id,
+            0,
+            "provider_connection_test",
+            json!({
+                "ok": ok, "durationMs": latency_ms,
+                "scope": "provider_connection_test_not_model_inference",
+            }),
+        );
         json!({
-            "ok": ok,
-            "providerId": provider_id,
-            "latencyMs": latency_ms,
-            "message": message,
-            "discoveredModels": discovered_models,
+            "ok": ok, "providerId": provider_id, "latencyMs": latency_ms,
+            "message": message, "discoveredModels": discovered_models,
+            "credentialsRejected": credentials_rejected,
         })
     }
 
+    fn apply_connection_result(entry: &mut ProviderEntry, result: &Value) {
+        entry.last_tested_ok = result["ok"].as_bool();
+        entry.last_latency_ms = result["latencyMs"].as_u64();
+        if let Some(models) = result["discoveredModels"].as_array() {
+            for id in models.iter().filter_map(Value::as_str) {
+                if !entry.models.iter().any(|model| model.id == id) {
+                    // Keep discovered OpenAI account and API models separate across mode changes.
+                    let label = if entry.id == "openai" {
+                        let scope = if entry.auth_mode == "oauth" {
+                            "Codex OAuth"
+                        } else {
+                            "Platform API"
+                        };
+                        format!("{id} ({scope})")
+                    } else {
+                        id.to_string()
+                    };
+                    entry
+                        .models
+                        .push(Self::model(id, &label, entry.context_window, true, true));
+                }
+            }
+            if !models
+                .iter()
+                .any(|model| model.as_str() == Some(entry.selected_model.as_str()))
+                && !entry.custom_models.contains(&entry.selected_model)
+            {
+                if let Some(first) = models.first().and_then(Value::as_str) {
+                    entry.selected_model = first.into();
+                }
+            }
+        }
+    }
+
+    fn ensure_available_model(entry: &mut ProviderEntry) {
+        if entry.models.iter().any(|m| {
+            m.id == entry.selected_model && !Self::is_model_available_for_provider(entry, m)
+        }) {
+            if let Some(first) = entry
+                .models
+                .iter()
+                .find(|m| Self::is_model_available_for_provider(entry, m))
+            {
+                entry.selected_model = first.id.clone();
+            }
+        }
+    }
     pub fn detect_local_servers(&self) -> Value {
         let targets = [
             ("ollama", "Ollama", "http://localhost:11434/v1/models"),
@@ -2235,6 +2412,8 @@ impl ProviderManager {
                 "skipped_load_failed"
             } else if let Some(entry) = candidate.providers.iter_mut().find(|p| p.id == provider) {
                 entry.auth_mode = "oauth".into();
+                if provider == "xai" { entry.base_url = "https://api.x.ai/v1".into(); }
+                Self::ensure_available_model(entry);
                 entry.oauth_access_token = access.clone();
                 entry.oauth_refresh_token = refresh;
                 entry.oauth_account_label = Some(label.into());
@@ -2899,7 +3078,7 @@ impl ProviderManager {
                 })
                 .or_else(|| st.providers.iter().find(|p| p.configured))?;
 
-            let cred = if entry.auth_mode == "oauth" && !entry.oauth_access_token.is_empty() {
+            let cred = if entry.auth_mode == "oauth" {
                 entry.oauth_access_token.clone()
             } else {
                 entry.api_key_raw.clone()
@@ -2942,7 +3121,7 @@ impl ProviderManager {
 
         // 1. OpenAI Codex OAuth (`chatgpt.com/backend-api/codex/responses` SSE stream)
         if provider_id == "openai"
-            && (auth_mode == "oauth" || Self::extract_chatgpt_account_id(&credential).is_some())
+            && auth_mode == "oauth"
             && !credential.starts_with("oauth_")
         {
             if let Some(account_id) = Self::extract_chatgpt_account_id(&credential) {
@@ -3469,7 +3648,7 @@ impl ProviderManager {
                 })
                 .or_else(|| st.providers.iter().find(|p| p.configured))? };
 
-            let cred = if entry.auth_mode == "oauth" && !entry.oauth_access_token.is_empty() {
+            let cred = if entry.auth_mode == "oauth" {
                 entry.oauth_access_token.clone()
             } else {
                 entry.api_key_raw.clone()
@@ -4573,6 +4752,78 @@ include!("provider_tool_anthropic.rs");
 mod provider_validation_tests {
     use super::*;
     #[test]
+    fn api_key_draft_uses_only_the_key_and_rejected_replacement_keeps_saved_settings() {
+        use std::io::{BufRead, Write};
+        let root = std::env::temp_dir().join(format!("quixi-key-validation-{}", Uuid::new_v4()));
+        let manager = ProviderManager::new(&root);
+        assert!(manager.save_provider(&json!({"providerId":"anthropic"}))["error"].is_string());
+        assert_eq!(
+            manager.test_provider(&json!({"providerId":"anthropic"}))["ok"],
+            false
+        );
+        assert_eq!(
+            manager.save_device_oauth("openai", 1, "ACCOUNT-TOKEN".into(), "".into(), 60_000)
+                ["status"],
+            "authorized"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (key, status) in [
+                ("good-key", "200 OK"),
+                ("good-key", "200 OK"),
+                ("bad-key", "401 Unauthorized"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                assert!(headers.starts_with("GET /v1/models "));
+                assert!(headers.contains(&format!("Bearer {key}\r\n")));
+                assert!(!headers.contains("ACCOUNT-TOKEN"));
+                let body = r#"{"data":[{"id":"platform-fixture"}]}"#;
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut draft = json!({"providerId":"openai","apiKey":"good-key","authMode":"api_key","baseUrl":url,"refreshModels":true});
+        assert_eq!(manager.test_provider(&draft)["ok"], true);
+        assert_eq!(
+            manager.get_public_state()["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "openai")
+                .unwrap()["authMode"],
+            "oauth"
+        );
+        assert_eq!(manager.save_provider(&draft)["modelDiscovery"]["ok"], true);
+        let before = fs::read(&manager.config_path).unwrap();
+        draft["apiKey"] = json!("bad-key");
+        assert!(manager.save_provider(&draft)["error"]
+            .as_str()
+            .unwrap()
+            .contains("401"));
+        assert_eq!(fs::read(&manager.config_path).unwrap(), before);
+        let state = manager.state.read();
+        let openai = state.providers.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(openai.api_key_raw, "good-key");
+        assert_eq!(openai.oauth_access_token, "ACCOUNT-TOKEN");
+        assert_eq!(openai.auth_mode, "api_key");
+        assert_eq!(openai.selected_model, "platform-fixture");
+        drop(state);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn invalid_custom_settings_do_not_mutate_or_persist_state() {
         let root=std::env::temp_dir().join(format!("quixi-provider-validation-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -4593,7 +4844,7 @@ mod provider_validation_tests {
         std::fs::create_dir_all(&root).unwrap();
         let manager=ProviderManager::new(&root);
         for provider in ["custom", "openrouter"] {
-            assert!(manager.save_provider(&json!({"providerId":provider,"baseUrl":"http://127.0.0.1:12345/v1","apiFormat":"openai","selectedModel":"advertised"})).get("error").is_none());
+            assert!(manager.save_provider(&json!({"providerId":provider,"baseUrl":"http://127.0.0.1:12345/v1","apiFormat":"openai","selectedModel":"advertised", "apiKey":if provider == "openrouter" {"fixture-key"} else {""}})).get("error").is_none());
             for id in ["  private/hidden:latest  ", "private/hidden:latest", "org/second@beta"] {
                 assert!(manager.save_provider(&json!({"providerId":provider,"customModel":id,"selectCustomModel":false,"setAsActive":false})).get("error").is_none());
             }
@@ -4643,7 +4894,7 @@ mod provider_validation_tests {
         server.join().unwrap();
         let result = manager.test_provider(&json!({"providerId":"custom","baseUrl":url,"apiKey":"synthetic-test-key"}));
         assert_eq!(result["ok"], false);
-        assert!(result["message"].as_str().unwrap().contains("Connection failed"));
+        assert!(result["message"].as_str().unwrap().contains("Could not reach"));
         drop(manager);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4674,7 +4925,7 @@ mod provider_validation_tests {
         manager.save_provider(&json!({"providerId":"custom","customModel":"unadvertised/private"}));
         assert_eq!(manager.test_provider(&json!({"providerId":"custom"}))["ok"],true);
         assert_eq!(manager.get_public_state()["activeModel"],"unadvertised/private");
-        assert_eq!(manager.save_provider(&json!({"providerId":"openrouter","baseUrl":url,"refreshModels":true}))["modelDiscovery"]["ok"],true);
+        assert_eq!(manager.save_provider(&json!({"providerId":"openrouter","baseUrl":url,"refreshModels":true,"apiKey":"fixture-key"}))["modelDiscovery"]["ok"],true);
         server.join().unwrap();
         drop(manager);
         let reopened = ProviderManager::new(&root);
@@ -4708,7 +4959,8 @@ mod provider_validation_tests {
         std::fs::create_dir_all(&root).unwrap();
         let manager=ProviderManager::new(&root);
         for provider in ["custom","openrouter"] {
-            manager.save_provider(&json!({"providerId":provider,"baseUrl":url,"apiFormat":"openai","selectedModel":"hidden-only"}));
+            let saved = manager.save_provider(&json!({"providerId":provider,"baseUrl":url,"apiFormat":"openai","selectedModel":"hidden-only","apiKey":if provider == "openrouter" {"fixture-key"} else {""}}));
+            assert!(saved.get("error").is_none());
             assert_eq!(manager.test_provider(&json!({"providerId":provider}))["ok"],true);
             let st=manager.state.read(); let entry=st.providers.iter().find(|p|p.id==provider).unwrap();
             assert!(entry.models.iter().any(|m|m.id=="hidden-only"));

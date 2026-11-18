@@ -5263,11 +5263,13 @@
 
   async function providerEditor(p, changed) {
     const error = el("div", { class: "form-error", role: "alert" });
+    const hasKey = p.hasApiKey ?? !!(p.apiKeyMasked && p.authMode !== "oauth");
+    const keyOptional = p.id === "custom" || p.category === "local";
     const key = el("input", {
       type: "password",
       autocomplete: "new-password",
-      placeholder: p.configured
-        ? "Leave blank to keep the stored credential"
+      placeholder: hasKey
+        ? "Leave blank to keep the stored API key"
         : p.keyPlaceholder || "API key",
       "aria-label": "API key",
     });
@@ -5298,22 +5300,25 @@
       field(
         "API key",
         key,
-        p.apiKeyMasked
-          ? "Stored credential: " + p.apiKeyMasked
-          : "Never paste a key into a conversation.",
+        hasKey ? "A key is already saved for this provider."
+          : keyOptional ? "Leave blank if this endpoint does not require a key."
+            : "Never paste a key into a conversation.",
       ),
       field("Endpoint", base),
       el("p", { class: "hint" }, "Models are loaded from the provider when you save. Choose a model in the chat dropdown; unadvertised models can also be added there."),
     );
     if (p.id === "custom" || p.id === "deepseek") content.append(field("API format", format));
-    const payload = () => ({
-      providerId: p.id,
-      ...(key.value ? { apiKey: key.value } : {}),
-      baseUrl: base.value.trim(),
-      apiFormat: format.value,
-      refreshModels: true,
-      setAsActive: true,
-    });
+    const payload = () => {
+      const apiKey = key.value.trim();
+      if (!apiKey && !hasKey && !keyOptional) throw new Error("Enter an API key for this provider.");
+      return {
+        providerId: p.id,
+        ...(apiKey ? { apiKey } : {}),
+        authMode: p.category === "local" ? "local" : p.id === "custom" ? "custom" : "api_key",
+        baseUrl: base.value.trim(),
+        apiFormat: p.id === "custom" || p.id === "deepseek" ? format.value : p.apiFormat || "openai",
+      };
+    };
     const actions = el(
       "div",
       { class: "form-actions" },
@@ -5338,7 +5343,7 @@
         async () => {
           try {
             error.textContent = "Saving provider and loading models…";
-            const r = await api("/api/quixi/providers/save", payload());
+            const r = await api("/api/quixi/providers/save", { ...payload(), refreshModels: true, setAsActive: true });
             if (r.error) throw new Error(r.error);
             const r2 = await api("/api/quixi/providers/complete-onboarding", {
               activeProvider: p.id,

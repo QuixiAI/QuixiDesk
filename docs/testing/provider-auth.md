@@ -1,0 +1,8 @@
+# Provider and MCP sign-in checks
+
+- **Grok:** Sign in with xAI. The app opens the prefilled page if xAI provides one, otherwise it opens the verification page and shows the user code. Approve in the browser; the dialog closes after the app verifies that the credential was saved. Canceling or closing the dialog invalidates that attempt.
+- **ChatGPT:** Enable device code authorization in ChatGPT security settings if required. Sign in with ChatGPT, enter the displayed code on the browser page, and approve. The dialog closes only after the approval has been exchanged for an access token and the saved token has been verified. ChatGPT sign-in uses Codex, not the OpenAI Platform API.
+- **API keys:** Use **Use an API key instead** for Grok or OpenAI. A draft test uses the key even if the account is already connected and doesn't update saved settings. A 401 or 403 from the model catalog during **Save & use provider** leaves the prior settings intact. Catalogs can be unavailable without proving that a key is invalid; in that case saving is allowed with a warning. Local and custom endpoints can be configured without a key when the endpoint permits it.
+- **MCP OAuth:** Click **Sign in** on a server. If the browser launch fails, use **Open sign-in page** or **Copy sign-in link**. The same attempt stays active and connection status continues to update automatically. Cancel and restart if the link is invalid or no longer active.
+
+A successful connection test verifies the provider's model catalog, not an inference request. Use the model picker's catalog refresh after account sign-in if you need an up-to-date list.

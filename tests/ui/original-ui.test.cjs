@@ -26,6 +26,7 @@ async function fixture({
   mcpAuthDelayed = false,
   providerId = "custom",
   grokOauth = null,
+  providerSaveError = null,
   permissions = [],
   schedules = [],
   catalogModels = [],
@@ -320,6 +321,7 @@ async function fixture({
     if (route === "/api/quixi/workspace/inspect")
       return { exists: true, path: folderPaths[body.path] || body.path };
     if (route === "/api/quixi/providers/save") {
+      if (providerSaveError) return { error: providerSaveError };
       const p = providers.providers.find((p) => p.id === body.providerId);
       if (body.customModel) {
         const id = body.customModel.trim();
@@ -857,6 +859,26 @@ test("ChatGPT opens its device page, displays the real code, and polls automatic
     for (let i = 0; i < 25 && editor.open; i++) await wait();
     assert.equal(editor.open, false);
     assert.equal(polls, 2);
+  } finally { f.close(); }
+});
+
+test("The account provider's API-key form requires a key and stays open on rejection", async () => {
+  const f = await fixture({ providerId: "openai", providerSaveError: "The endpoint rejected the credential (HTTP 401)." });
+  try {
+    const editor = await grokEditor(f, "OpenAI");
+    editor.querySelector("details").open = true;
+    await f.click("Save & use provider");
+    assert.match(editor.querySelector(".form-error").textContent, /Enter an API key/);
+    assert.equal(f.calls.some(c => c.route === "/api/quixi/providers/save"), false);
+    editor.querySelector('input[type="password"]').value = " fixture-key ";
+    await f.click("Test connection");
+    await f.click("Save & use provider");
+    assert.ok(editor.open);
+    assert.match(editor.querySelector(".form-error").textContent, /HTTP 401/);
+    const requests = f.calls.filter(c => /providers\/(test|save)$/.test(c.route));
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(c => c.body.authMode === "api_key" && c.body.apiKey === "fixture-key"));
+    assert.equal(f.calls.some(c => c.route === "/api/quixi/providers/complete-onboarding"), false);
   } finally { f.close(); }
 });
 

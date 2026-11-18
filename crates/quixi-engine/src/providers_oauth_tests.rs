@@ -335,6 +335,7 @@ fn oauth_loopback(
                     Err(e) => panic!("Missing OAuth request to {path}: {e}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
