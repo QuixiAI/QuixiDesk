@@ -1381,10 +1381,36 @@ test("MCP OAuth rejects non-web authorization URLs and builtins have no connecti
   const f=await fixture({mcpAuthUrl:"file:///tmp/unsafe",mcpServers:[{name:"remote",status:"needs_auth",tools:[]},{name:"builtin",builtin:true,status:"ready",isConnected:true,toolsEnumerated:true,tools:[{name:"read",inputSchema:{type:"object"}}]}]});
   try {
     await f.click("Tools & skills");await f.click("Sign in remote");
-    assert.match(f.w.document.getElementById("toasts").textContent,/Only HTTP and HTTPS/);
+    assert.match(f.w.document.querySelector('[data-server="remote"] .mcp-auth-hint').textContent,/Only HTTP and HTTPS/);
     assert.equal(f.calls.some(c=>c.route==="/__eipc__/open-external"),false);
     const builtin=f.w.document.querySelector('[data-server="builtin"]');
     for (const button of builtin.querySelectorAll('[data-mcp-action]')) assert.equal(button.hidden,button.dataset.mcpAction!=="catalog");
+  } finally { f.close(); }
+});
+
+test("MCP OAuth offers retry and copy after browser launch fails without restarting sign-in", async () => {
+  const servers = [{ name: "remote", status: "needs_auth", tools: [] }];
+  let launches = 0;
+  const f = await fixture({ mcpServers: servers, grokOauth: { open: () => ({ ok: ++launches > 1 }) } });
+  try {
+    await f.click("Tools & skills");
+    await f.click("Sign in remote");
+    const row = f.w.document.querySelector('[data-server="remote"]');
+    assert.match(row.querySelector(".mcp-auth-hint").textContent, /Could not open the system browser/);
+    f.w.dispatchEvent(new f.w.CustomEvent("quixi:event", { detail: { channel: "quixi:mcp-updated", payload: {} } }));
+    await wait();
+    assert.equal(launches, 1, "updates should not relaunch the failed attempt");
+    await f.click("Copy sign-in link for remote");
+    assert.equal(f.calls.find(c => c.clipboard).clipboard, servers[0].authorizationUrl);
+    await f.click("Open sign-in page for remote");
+    assert.equal(launches, 2);
+    assert.equal(f.calls.filter(c => c.member === "authenticate").length, 1);
+    assert.match(row.querySelector(".mcp-auth-hint").textContent, /Complete sign-in in your browser/);
+    Object.assign(servers[0], { status: "ready", isConnected: true, toolsEnumerated: true });
+    f.w.dispatchEvent(new f.w.CustomEvent("quixi:event", { detail: { channel: "quixi:mcp-updated", payload: {} } }));
+    await wait();
+    assert.equal(row.querySelector(".mcp-state").textContent, "Ready");
+    assert.equal(row.querySelector('[data-mcp-action="copyAuth"]').hidden, true);
   } finally { f.close(); }
 });
 

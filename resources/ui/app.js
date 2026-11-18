@@ -4400,9 +4400,8 @@
   let toolsLoadInFlight = null;
   let mcpCatalogDialog = null;
   const mcpBusy = new Set();
-  const mcpAuthUrls = new Map();
+  const mcpAuth = new Map();
   const mcpAuthRequested = new Set();
-  const mcpAuthOpened = new Set();
   const mcpStatusLabels = {
     configured: "Not connected", starting: "Starting", initializing: "Initializing",
     discovering: "Discovering tools", ready: "Ready", refreshing: "Refreshing tools",
@@ -4410,6 +4409,31 @@
   };
   const mcpPending = (status) => ["starting", "initializing", "discovering", "refreshing"].includes(status);
   const mcpError = (server) => typeof server.error === "string" ? server.error : server.error?.message || "";
+  function mcpBrowserAttempt(attempt, rawUrl) {
+    let url;
+    try { url = new URL(rawUrl); } catch { /* Invalid authorization metadata. */ }
+    const allowed = url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+    return { attempt, rawUrl, url: allowed ? url.href : null, launch: "idle" };
+  }
+  async function openMcpSignIn(name, { automatic = false } = {}) {
+    const auth = mcpAuth.get(name);
+    if (!auth?.url || auth.launch === "opening") return;
+    auth.launch = "opening";
+    mcpAuthRequested.delete(name);
+    if (!automatic) updateMcpConnections();
+    let opened = false;
+    try { await openExternal(auth.url); opened = true; }
+    catch { /* The native bridge rejects if it cannot launch the browser. */ }
+    if (mcpAuth.get(name) !== auth) return;
+    auth.launch = opened ? "opened" : "failed";
+    updateMcpConnections();
+  }
+  async function copyMcpSignIn(name) {
+    const url = mcpAuth.get(name)?.url;
+    if (!url) return;
+    try { await copy(url); toast("Sign-in link copied."); }
+    catch { toast("Could not copy the sign-in link. Try opening the sign-in page again.", true); }
+  }
   async function loadTools({ poll = false } = {}) {
     if (toolsLoadInFlight) return toolsLoadInFlight;
     clearTimeout(toolsPollTimer);
@@ -4446,12 +4470,14 @@
       if (result?.error) throw new Error(typeof result.error === "string" ? result.error : result.error.message);
       if (action === "authenticate") {
         if (result?.status !== "authenticating" && typeof result?.url !== "string") throw new Error("The server did not start sign-in.");
+        // Don't let a status read started before authenticate clear the new intent.
+        if (toolsLoadInFlight) await toolsLoadInFlight;
         mcpAuthRequested.add(name);
-        if (typeof result?.url === "string") mcpAuthUrls.set(name, result.url);
+        if (typeof result?.url === "string" && result.url) mcpAuth.set(name, mcpBrowserAttempt(result.authAttempt, result.url));
         await loadTools({ poll: true });
       } else {
         if (result?.ok !== true) throw new Error("The connection action was not accepted.");
-        if (["cancelAuthentication", "forgetAuthentication"].includes(action)) { mcpAuthUrls.delete(name); mcpAuthRequested.delete(name); }
+        if (["cancelAuthentication", "forgetAuthentication"].includes(action)) { mcpAuth.delete(name); mcpAuthRequested.delete(name); }
         await loadTools({ poll: true });
       }
     } finally {
@@ -4472,10 +4498,14 @@
     forget.dataset.mcpAction = "forgetAuthentication";
     forget.setAttribute("aria-label", `Forget sign-in for ${server.name}`);
     controls.append(forget);
-    const browser = button("Open sign-in page", () => openExternal(mcpAuthUrls.get(server.name)), "quiet");
+    const browser = button("Open sign-in page", () => openMcpSignIn(server.name), "quiet");
     browser.dataset.mcpAction = "openAuth";
     browser.setAttribute("aria-label", `Open sign-in page for ${server.name}`);
     controls.append(browser);
+    const copyLink = button("Copy sign-in link", () => copyMcpSignIn(server.name), "quiet");
+    copyLink.dataset.mcpAction = "copyAuth";
+    copyLink.setAttribute("aria-label", `Copy sign-in link for ${server.name}`);
+    controls.append(copyLink);
     const catalog = button("View tools", () => showMcpCatalog(server.name), "quiet");
     catalog.dataset.mcpAction = "catalog";
     catalog.setAttribute("aria-label", `View tools for ${server.name}`);
@@ -4499,23 +4529,32 @@
     const error = document.getElementById("mcp-load-error");
     if (error) { error.textContent = toolsData.error; error.hidden = !toolsData.error; }
     const current = new Map(Array.from(list.children).map((row) => [row.dataset.server, row]));
+    const present = new Set();
+    const autoOpen = [];
     for (const server of toolsData.servers) {
+      present.add(server.name);
       let row = current.get(server.name);
       if (!row) { row = mcpConnectionRow(server); list.append(row); }
       current.delete(server.name);
       const status = server.status || "configured";
-      if (["ready", "failed", "disabled", "disconnected", "needs_auth"].includes(status)) {
-        mcpAuthUrls.delete(server.name); mcpAuthRequested.delete(server.name);
-      }
-      if (status === "authenticating" && typeof server.authorizationUrl === "string" && server.authorizationUrl) mcpAuthUrls.set(server.name, server.authorizationUrl);
-      const authUrl = mcpAuthUrls.get(server.name);
-      if (status === "authenticating" && authUrl && mcpAuthRequested.has(server.name)) {
-        const attempt = `${server.name}:${server.authAttempt || authUrl}`;
-        if (!mcpAuthOpened.has(attempt)) {
-          mcpAuthOpened.add(attempt);
-          openExternal(authUrl).catch(error => toast(error.message, true));
+      let auth = mcpAuth.get(server.name);
+      if (status !== "authenticating") {
+        mcpAuth.delete(server.name); mcpAuthRequested.delete(server.name);
+        auth = undefined;
+      } else {
+        if (auth?.attempt && server.authAttempt && auth.attempt !== server.authAttempt) {
+          mcpAuth.delete(server.name);
+          auth = undefined;
         }
+        const rawUrl = server.authorizationUrl;
+        if (typeof rawUrl === "string" && rawUrl && auth?.rawUrl !== rawUrl) {
+          auth = mcpBrowserAttempt(server.authAttempt, rawUrl);
+          mcpAuth.set(server.name, auth);
+        }
+        if (auth && server.authAttempt) auth.attempt = server.authAttempt;
       }
+      const willAutoOpen = auth?.url && auth.launch === "idle" && mcpAuthRequested.has(server.name);
+      if (willAutoOpen) autoOpen.push(server.name);
       row.dataset.status = status;
       row.querySelector(".mcp-state").textContent = mcpStatusLabels[status] || "Unavailable";
       const count = Array.isArray(server.tools) ? server.tools.length : 0;
@@ -4524,7 +4563,13 @@
         ? `${count} ${count === 1 ? "tool" : "tools"}${stale ? " in last-known catalog · connection not verified" : " discovered"}`
         : (mcpPending(status) ? "Waiting for server initialization and tool discovery." : "Tool discovery has not completed.");
       const authHint = row.querySelector(".mcp-auth-hint");
-      authHint.textContent = status === "authenticating" ? (authUrl ? "Complete sign-in in your browser. This connection will update automatically." : "Preparing secure sign-in… Your browser will open when the server is ready.") : "";
+      authHint.textContent = status !== "authenticating" ? ""
+        : !auth ? (mcpAuthRequested.has(server.name) ? "Preparing secure sign-in… Your browser will open when the server is ready." : "Preparing secure sign-in…")
+        : !auth.url ? "The sign-in link is invalid. Cancel sign-in and try again. Only HTTP and HTTPS links without embedded credentials are supported."
+        : auth.launch === "failed" ? "Could not open the system browser. Try opening the sign-in page again or copy the link into your browser. QuixiDesk is still waiting for sign-in."
+        : willAutoOpen || auth.launch === "opening" ? "Opening the sign-in page in your browser…"
+        : auth.launch === "opened" ? "Complete sign-in in your browser. This connection will update automatically."
+        : "Open the sign-in page or copy the link into your browser. This connection will update automatically.";
       authHint.hidden = !authHint.textContent;
       const last = row.querySelector(".mcp-last-success");
       const timestamp = server.lastSuccessAt;
@@ -4560,17 +4605,20 @@
           : action === "reconnect" ? status !== "failed" && !server.circuitOpen
           : action === "authenticate" ? status !== "needs_auth"
           : action === "cancelAuthentication" ? status !== "authenticating"
-          : action === "openAuth" ? status !== "authenticating" || !mcpAuthUrls.has(server.name)
+          : (action === "openAuth" || action === "copyAuth") ? !auth?.url
           : action === "forgetAuthentication" ? !server.hasAuth
           : action === "refresh" ? status !== "ready"
           : action === "disconnect" ? !(server.isConnected || mcpPending(status))
           : false;
-        control.disabled = mcpBusy.has(server.name) || (action === "catalog" && count === 0);
+        control.disabled = mcpBusy.has(server.name) || (action === "catalog" && count === 0) || (action === "openAuth" && (willAutoOpen || auth?.launch === "opening"));
       }
     }
     for (const row of current.values()) row.remove();
+    for (const name of mcpAuth.keys()) if (!present.has(name)) mcpAuth.delete(name);
+    for (const name of mcpAuthRequested) if (!present.has(name)) mcpAuthRequested.delete(name);
     if (!toolsData.servers.length) list.append(el("p", { class: "muted", "data-server": "" }, "No MCP servers are configured."));
     capabilityUI?.enhanceConnections();
+    for (const name of autoOpen) openMcpSignIn(name, { automatic: true });
   }
   function showMcpCatalog(name) {
     const search = el("input", { type: "search", placeholder: "Search tool names and descriptions", "aria-label": `Search tools for ${name}` });
@@ -5563,9 +5611,10 @@
   }
   async function openExternal(url) {
     const parsed = new URL(url);
-    if (!["https:", "http:"].includes(parsed.protocol))
+    if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password)
       throw new Error("Only HTTP and HTTPS links can be opened.");
-    await api("/__eipc__/open-external", { url: parsed.href });
+    const result = await api("/__eipc__/open-external", { url: parsed.href });
+    if (result?.ok !== true) throw new Error("Could not open the system browser.");
   }
   async function toggleBrowser() {
     state.browser = !state.browser;
