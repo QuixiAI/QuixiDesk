@@ -5130,6 +5130,137 @@
     draw();
     dialog("Model providers", body, { wide: true });
   }
+  function grokSignIn(d, screen, setup, refresh) {
+    const status = el("p", { role: "status" });
+    const fallback = el("div", {});
+    const browserAction = el("div", {});
+    const pollPath = "/api/quixi/providers/oauth/poll";
+    let attempt;
+
+    function cancel(state) {
+      if (state) void api(pollPath, { providerId: "xai", state, cancel: true }).catch(() => {});
+    }
+    function stop() {
+      const a = attempt;
+      attempt = null;
+      clearTimeout(a?.timer);
+      cancel(a?.state);
+    }
+    const active = (a) => attempt === a && d.open;
+    d.addEventListener("close", stop);
+
+    async function start() {
+      stop();
+      const a = (attempt = {});
+      setup.hidden = true;
+      status.textContent = "Starting Grok sign-in…";
+      fallback.replaceChildren();
+      browserAction.replaceChildren();
+      screen.replaceChildren(status, fallback, browserAction);
+      screen.hidden = false;
+      screen.focus();
+
+      function fail(message) {
+        if (!active(a)) return;
+        stop();
+        status.textContent = message;
+        fallback.replaceChildren();
+        browserAction.replaceChildren(button("Try again", start, "primary"));
+      }
+
+      try {
+        const r = await api("/api/quixi/providers/oauth/start", {
+          providerId: "xai",
+          openBrowser: false,
+        });
+        if (!active(a)) {
+          cancel(r?.state);
+          return;
+        }
+        a.state = r?.state;
+        if (!r?.ok || !r.verificationUrl || !a.state) {
+          fail(r?.error || "Could not start Grok sign-in.");
+          return;
+        }
+        let interval = r.pollIntervalMs || 5000;
+        let delay = interval;
+        const deadline = Date.now() + (r.expiresInMs || 900000);
+        const waiting = "Finish signing in with xAI in your browser. QuixiDesk will detect approval automatically.";
+        status.textContent = waiting;
+        if (r.userCode) {
+          fallback.replaceChildren(el("p", {}, "If prompted, enter this code: ", el("code", {}, r.userCode)));
+        }
+        async function openSignInPage() {
+          try {
+            await openExternal(r.verificationUrl);
+            if (active(a)) status.textContent = waiting;
+          } catch (_) {
+            if (active(a)) status.textContent = "Could not open your browser automatically. Use Open sign-in page to try again.";
+          }
+        }
+        browserAction.replaceChildren(button("Open sign-in page", openSignInPage, "quiet"));
+        void openSignInPage();
+
+        function schedule() {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            fail("Grok sign-in expired.");
+          } else {
+            a.timer = setTimeout(poll, Math.min(delay, remaining, 2147483647));
+          }
+        }
+
+        async function poll() {
+          if (!active(a)) return;
+          if (Date.now() >= deadline) {
+            fail("Grok sign-in expired.");
+            return;
+          }
+          let v;
+          try {
+            v = await api(pollPath, { providerId: "xai", state: a.state });
+          } catch (_) {
+            v = { status: "retry" };
+          }
+          if (!active(a)) return;
+          switch (v?.status) {
+            case "authorized":
+              attempt = null;
+              status.textContent = "Grok connected.";
+              fallback.replaceChildren();
+              browserAction.replaceChildren();
+              d.close();
+              toast("Grok connected.");
+              try {
+                await refresh();
+              } catch (_) {
+                toast("Grok is connected, but the provider list could not refresh.", true);
+              }
+              return;
+            case "pending":
+              delay = interval;
+              break;
+            case "slow_down":
+              interval += 5000;
+              delay = Math.max(delay, interval);
+              break;
+            case "retry":
+              delay = Math.max(interval, Math.min(delay * 2, 60000));
+              break;
+            default:
+              fail(v?.error || "Could not finish Grok sign-in.");
+              return;
+          }
+          schedule();
+        }
+        schedule();
+      } catch (_) {
+        fail("Could not start Grok sign-in. Try again.");
+      }
+    }
+    return start;
+  }
+
   async function providerEditor(p, changed) {
     const error = el("div", { class: "form-error", role: "alert" });
     const key = el("input", {
@@ -5183,7 +5314,6 @@
       refreshModels: true,
       setAsActive: true,
     });
-    let oauthTimer;
     const actions = el(
       "div",
       { class: "form-actions" },
@@ -5228,7 +5358,8 @@
         "primary",
       ),
     );
-    if (p.supportsOauth || p.supportsOAuth) {
+    const grok = p.id === "xai" && (p.supportsOauth || p.supportsOAuth);
+    if (!grok && (p.supportsOauth || p.supportsOAuth)) {
       const oauth = el("div", {});
       content.append(
         el("hr"),
@@ -5302,9 +5433,20 @@
         ),
       );
     content.append(error, actions);
-    const d = dialog(p.name, content);
+    const manual = grok ? el("details", {}, el("summary", {}, "Use an API key instead"), content) : null;
+    const screen = grok ? el("div", { hidden: true, tabindex: "-1" }) : null;
+    const setup = grok ? el("div", {},
+      el("p", {}, "Connect your xAI account to use Grok."),
+      button("Sign in with xAI", () => startGrok(), "primary"),
+      manual,
+    ) : null;
+    const d = dialog(p.name, grok ? el("div", {}, setup, screen) : content);
+    const startGrok = grok ? grokSignIn(d, screen, setup, async () => {
+      await loadProviders();
+      await changed?.();
+    }) : null;
+    if (grok) setup.querySelector("button").focus();
     d.addEventListener("close", () => {
-      clearInterval(oauthTimer);
       key.value = "";
     });
   }

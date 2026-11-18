@@ -18,10 +18,11 @@ For xAI, expect:
 2. `discovery`, `discovery_fields`: HTTP/transport/JSON outcome and presence of
    discovery endpoints (the endpoint URLs themselves are not logged).
 3. `device_authorization`, `initiation_result`: remote response outcome and
-   whether required device response fields were present. An incomplete response
-   can still lead to local fallback codes under the current implementation.
-4. `browser_launch`, if requested outside tests: whether the opener process
-   spawned. This does not prove the browser loaded the verification page.
+   whether the device response was usable and the link was prefilled. An
+   incomplete response fails the attempt; QuixiDesk never fabricates a code.
+4. The desktop opens the verification page through its native browser opener.
+   `browser_launch` is recorded only when the engine itself is asked to open the
+   browser. Spawning an opener does not prove the page loaded.
 5. `poll`: pending-session/client availability and session age.
 6. `token_poll`: HTTP status, duration, JSON validity, transport category, and
    allowlisted OAuth error code. `authorization_pending` and `slow_down` are
@@ -34,8 +35,12 @@ For xAI, expect:
 9. `authorized`: token received, with `apiAuthenticationVerified: false`.
    OAuth completion does not perform a model API request.
 
-An unsuccessful poll ends with `poll_result: pending`; the preceding records now
-explain whether that was normal waiting or a failure hidden by existing behavior.
+The desktop opens the prefilled link when available; otherwise it shows the
+provider-issued code beside the waiting status. It polls automatically at the
+provider's interval. `poll_result` distinguishes `pending`, `slow_down` (adds
+five seconds), and `retry` (backs off) from `expired`, `denied`, `failed`,
+`cancelled`, and `authorized`. Closing the dialog cancels its attempt. The
+dialog reports success only after the received credential is saved and read back.
 An explicit provider connection test emits `provider_connection_test` with its
 boolean result and duration. This tests provider connectivity, not model inference.
 
@@ -46,10 +51,8 @@ raw response bodies, remote error descriptions, URLs, or exception strings are
 included in these OAuth records. Only fixed labels, allowlisted errors, booleans,
 and numeric metadata are recorded. Unknown provider IDs are normalized to `other`.
 
-This is instrumentation, not a redesign of the OAuth flow: it does not change the
-existing fallback codes, pending/authorized responses, or success indicators, nor
-does it introduce an automatic live xAI API test. Detailed HTTP-stage tracing is
-for xAI; shared polling/persistence outcomes also cover OpenAI.
+OAuth does not run a live xAI model API test. Detailed HTTP-stage tracing is for
+xAI; shared persistence outcomes also cover OpenAI, whose sign-in UI is unchanged.
 
 Run regression coverage with:
 

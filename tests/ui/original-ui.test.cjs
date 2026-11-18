@@ -25,6 +25,7 @@ async function fixture({
   mcpAuthUrl = "https://example.invalid/oauth/authorize?state=fixture",
   mcpAuthDelayed = false,
   providerId = "custom",
+  grokOauth = null,
   permissions = [],
   schedules = [],
   catalogModels = [],
@@ -83,7 +84,8 @@ async function fixture({
     providers: [
       {
         id: providerId,
-        name: "Custom endpoint",
+        name: providerId === "xai" ? "Grok" : "Custom endpoint",
+        supportsOauth: providerId === "xai",
         configured: true,
         selectedModel: "fixture-model",
         baseUrl: "http://127.0.0.1:18775/v1",
@@ -286,7 +288,9 @@ async function fixture({
   };
   const api = async (route, body) => {
     calls.push({ route, body });
-    if (route === "/__eipc__/open-external") return {ok:true};
+    if (route === "/__eipc__/open-external") return grokOauth?.open ? grokOauth.open(body) : {ok:true};
+    if (route === "/api/quixi/providers/oauth/start") return grokOauth.start(body);
+    if (route === "/api/quixi/providers/oauth/poll") return grokOauth.poll(body);
     if (route === "/api/quixi/providers") return providers;
     if (route === "/api/quixi/providers/complete-onboarding") {
       if (body && typeof body.subagentModel === "string") {
@@ -823,6 +827,112 @@ test("gallery thumbnails are offline and cannot run artifact scripts", async () 
   } finally {
     f.close();
   }
+});
+
+async function grokEditor(f) {
+  for (const label of ["Settings", "Providers", "Manage providers", "Configure"]) await f.click(label);
+  return f.w.document.querySelector('dialog[aria-label="Grok"]');
+}
+
+test("Grok opens its prefilled page and closes only after automatic approval", async () => {
+  const url = "https://example.invalid/device?code=prefilled";
+  let polls = 0;
+  const f = await fixture({ providerId: "xai", grokOauth: {
+    start: () => ({ ok: true, state: "device-attempt", verificationUrl: url, pollIntervalMs: 100, expiresInMs: 5000 }),
+    poll: () => ({ status: ++polls === 1 ? "pending" : "authorized" }),
+  }});
+  try {
+    const editor = await grokEditor(f);
+    assert.equal(editor.querySelector("details").open, false);
+    await f.click("Sign in with xAI");
+    assert.equal(editor.querySelector("code"), null);
+    assert.match(editor.querySelector('[role="status"]').textContent, /detect approval automatically/);
+    assert.ok(!editor.textContent.includes("Check sign-in"));
+    assert.ok(editor.open, "an existing credential must not count as approval");
+    assert.deepEqual(f.calls.filter(c => c.route === "/__eipc__/open-external").map(c => c.body.url), [url]);
+    for (let i = 0; i < 25 && editor.open; i++) await wait();
+    assert.equal(editor.open, false);
+    const requests = f.calls.filter(c => c.route === "/api/quixi/providers/oauth/poll");
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(c => c.body.state === "device-attempt" && !c.body.cancel));
+  } finally { f.close(); }
+});
+
+test("Grok shows a fallback code, can recover browser launch, and cancels on close", async () => {
+  let opens = 0;
+  const f = await fixture({ providerId: "xai", grokOauth: {
+    start: () => ({ ok: true, state: "fallback", verificationUrl: "https://example.invalid/device", userCode: "ABCD-FGHI", pollIntervalMs: 5000 }),
+    open: () => { if (++opens === 1) throw new Error("Cannot open fixture browser"); },
+    poll: () => ({ status: "cancelled" }),
+  }});
+  try {
+    const editor = await grokEditor(f);
+    await f.click("Sign in with xAI");
+    assert.equal(editor.querySelector("code").textContent, "ABCD-FGHI");
+    assert.match(editor.querySelector('[role="status"]').textContent, /Could not open your browser/);
+    await f.click("Open sign-in page");
+    assert.equal(opens, 2);
+    editor.close();
+    const requests = f.calls.filter(c => c.route === "/api/quixi/providers/oauth/poll");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.cancel, true);
+    assert.equal(requests[0].body.state, "fallback");
+  } finally { f.close(); }
+});
+
+test("Closing Grok setup before start responds cancels the late attempt without opening a browser", async () => {
+  let respond;
+  const f = await fixture({ providerId: "xai", grokOauth: {
+    start: () => new Promise(resolve => { respond = resolve; }),
+    poll: () => ({ status: "cancelled" }),
+  }});
+  try {
+    const editor = await grokEditor(f);
+    await f.click("Sign in with xAI");
+    editor.close();
+    respond({ ok: true, state: "late", verificationUrl: "https://example.invalid/device" });
+    await wait();
+    assert.equal(f.calls.some(c => c.route === "/__eipc__/open-external"), false);
+    const request = f.calls.find(c => c.route === "/api/quixi/providers/oauth/poll");
+    assert.equal(request?.body.cancel, true);
+    assert.equal(request?.body.state, "late");
+  } finally { f.close(); }
+});
+
+test("Grok honors slow-down, stops at expiry, and offers a fresh start", async () => {
+  const pollIntervalMs = 701;
+  let starts = 0;
+  const f = await fixture({ providerId: "xai", grokOauth: {
+    start: () => ({ ok: true, state: `attempt-${++starts}`, verificationUrl: "https://example.invalid/device", pollIntervalMs, expiresInMs: 8000 }),
+    poll: ({ cancel }) => ({ status: cancel ? "cancelled" : "slow_down" }),
+  }});
+  try {
+    const editor = await grokEditor(f);
+    const scheduled = [];
+    const setTimeout = f.w.setTimeout.bind(f.w);
+    f.w.setTimeout = (fn, delay, ...args) => {
+      if (delay === pollIntervalMs || delay === pollIntervalMs + 5000) {
+        scheduled.push({ fn, delay });
+        return 0;
+      }
+      return setTimeout(fn, delay, ...args);
+    };
+    let now = 1000;
+    f.w.Date.now = () => now;
+    await f.click("Sign in with xAI");
+    assert.equal(scheduled[0].delay, pollIntervalMs);
+    now += pollIntervalMs;
+    await scheduled[0].fn();
+    assert.equal(scheduled[1].delay, pollIntervalMs + 5000);
+    now = 9000;
+    await scheduled[1].fn();
+    assert.match(editor.querySelector('[role="status"]').textContent, /expired/);
+    const polls = f.calls.filter(c => c.route === "/api/quixi/providers/oauth/poll");
+    assert.deepEqual(polls.map(c => !!c.body.cancel), [false, true]);
+    await f.click("Try again");
+    assert.equal(starts, 2);
+    assert.equal(scheduled[2].delay, pollIntervalMs);
+  } finally { f.close(); }
 });
 
 for (const providerId of ["custom", "openrouter"])

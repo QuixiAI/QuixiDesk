@@ -2,6 +2,114 @@ use super::*;
 use std::io::{BufRead, Write};
 
 #[test]
+fn xai_device_flow_prefers_prefilled_link_and_scopes_cancellation() {
+    let root = std::env::temp_dir().join(format!("quixi-oauth-device-{}", Uuid::new_v4()));
+    let manager = ProviderManager::new(&root);
+    let endpoint = url::Url::parse("https://auth.example.test/token").unwrap();
+    let mut device = json!({
+        "verification_uri": "https://auth.example.test/device",
+        "verification_uri_complete": "https://auth.example.test/device?code=SECRET_CODE",
+        "user_code": "SECRET_CODE",
+        "device_code": "SECRET_DEVICE",
+        "interval": 3,
+        "expires_in": 120,
+    });
+    let respond = |device, generation| {
+        manager.accept_xai_device(device, endpoint.clone(), generation, oauth_now_ms(), false)
+    };
+    let first = manager.begin_xai_oauth();
+    let prefilled = respond(device.clone(), first);
+    assert_eq!(
+        prefilled["verificationUrl"],
+        device["verification_uri_complete"]
+    );
+    assert!(prefilled["userCode"].is_null());
+    assert_eq!(prefilled["pollIntervalMs"], 3000);
+    assert_eq!(prefilled["expiresInMs"], 120000);
+
+    device
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_uri_complete");
+    let fallback = respond(device.clone(), manager.begin_xai_oauth());
+    assert_eq!(respond(device.clone(), first)["ok"], false);
+    assert_eq!(fallback["verificationUrl"], device["verification_uri"]);
+    assert_eq!(fallback["userCode"], "SECRET_CODE");
+    let poll = |state: &Value, cancel| {
+        manager
+            .complete_or_poll_oauth(&json!({"providerId": "xai", "state": state, "cancel": cancel}))
+    };
+    poll(&prefilled["state"], true);
+    assert_eq!(
+        manager.pending_oauth.read()["xai"].state,
+        fallback["state"].as_str().unwrap()
+    );
+    assert_eq!(poll(&fallback["state"], true)["status"], "cancelled");
+    assert!(!manager.pending_oauth.read().contains_key("xai"));
+
+    let expired = respond(device.clone(), manager.begin_xai_oauth());
+    manager
+        .pending_oauth
+        .write()
+        .get_mut("xai")
+        .unwrap()
+        .expires_at_ms = 0;
+    assert_eq!(poll(&expired["state"], false)["status"], "expired");
+    assert!(!manager.pending_oauth.read().contains_key("xai"));
+    device["verification_uri"] = json!("http://auth.example.test/device");
+    assert_eq!(respond(device, manager.begin_xai_oauth())["ok"], false);
+    assert!(!manager.pending_oauth.read().contains_key("xai"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn xai_poll_distinguishes_waiting_from_retry_and_terminal_failures() {
+    for (http, body, expected) in [
+        (
+            400,
+            Some(json!({"error":"authorization_pending"})),
+            "pending",
+        ),
+        (400, Some(json!({"error":"slow_down"})), "slow_down"),
+        (429, None, "slow_down"),
+        (503, None, "retry"),
+        (400, Some(json!({"error":"expired_token"})), "expired"),
+        (403, Some(json!({"error":"access_denied"})), "denied"),
+        (400, Some(json!({"error":"invalid_client"})), "failed"),
+        (200, Some(json!({"access_token":" "})), "failed"),
+    ] {
+        let response = Some((reqwest::StatusCode::from_u16(http).unwrap(), body));
+        assert_eq!(
+            XaiPoll::parse(response).reply().unwrap()["status"],
+            expected
+        );
+    }
+    assert_eq!(XaiPoll::parse(None).reply().unwrap()["status"], "retry");
+}
+
+#[test]
+fn xai_cannot_report_authorized_if_credential_save_fails() {
+    let root = std::env::temp_dir().join(format!("quixi-oauth-write-{}", Uuid::new_v4()));
+    let manager = ProviderManager::new(&root);
+    if root.exists() {
+        fs::remove_dir_all(&root).unwrap();
+    }
+    fs::write(&root, "not a directory").unwrap();
+    let result = manager.save_xai_oauth(42, "SECRET_ACCESS".into(), String::new(), 60_000);
+    assert_eq!(result["status"], "failed");
+    let state = manager.state.read();
+    assert!(
+        !state
+            .providers
+            .iter()
+            .find(|p| p.id == "xai")
+            .unwrap()
+            .configured
+    );
+    fs::remove_file(root).unwrap();
+}
+
+#[test]
 fn oauth_diagnostics_classify_responses_without_recording_secrets() {
     let root = std::env::temp_dir().join(format!("quixi-oauth-diag-{}", Uuid::new_v4()));
     let manager = ProviderManager::new(&root);
@@ -62,7 +170,9 @@ fn oauth_diagnostics_classify_responses_without_recording_secrets() {
         let result =
             manager.oauth_json(42, "token_poll", client.get(url).bearer_auth("SECRET_AUTH"));
         server.join().unwrap();
-        assert_eq!(result.is_some(), status == 200 && outcome != "invalid_json");
+        let (actual_status, json) = result.unwrap();
+        assert_eq!(actual_status.as_u16(), status);
+        assert_eq!(json.is_some(), outcome != "invalid_json");
         let text = fs::read_to_string(root.join("logs/provider-diagnostics.jsonl")).unwrap();
         assert!(
             !text.contains("SECRET"),
@@ -96,7 +206,7 @@ fn oauth_diagnostics_classify_responses_without_recording_secrets() {
         json!({"sessionPresent": false}),
     );
     let result = manager.complete_or_poll_oauth(&json!({"providerId":"xai"}));
-    assert_eq!(result["status"], "pending");
+    assert_eq!(result["status"], "expired");
     let text = fs::read_to_string(root.join("logs/provider-diagnostics.jsonl")).unwrap();
     assert!(!text.contains("SECRET"));
     assert!(text.contains("\"sessionPresent\":false"));
@@ -160,10 +270,12 @@ fn oauth_authorization_logs_verified_persistence_not_api_validation() {
             device_id: "SECRET_DEVICE_CODE".into(),
             token_endpoint: url,
             created_at_ms: 42,
+            expires_at_ms: oauth_now_ms() + 60_000,
         },
     );
     assert_eq!(
-        manager.complete_or_poll_oauth(&json!({"providerId":"xai"}))["status"],
+        manager.complete_or_poll_oauth(&json!({"providerId":"xai", "state":"SECRET_STATE"}))
+            ["status"],
         "authorized"
     );
     server.join().unwrap();
@@ -181,5 +293,16 @@ fn oauth_authorization_logs_verified_persistence_not_api_validation() {
     assert_eq!(saved["details"]["readBackVerified"], true);
     let authorized = rows.iter().find(|r| r["stage"] == "authorized").unwrap();
     assert_eq!(authorized["details"]["apiAuthenticationVerified"], false);
+    let state = manager.state.read();
+    assert_eq!(
+        state
+            .providers
+            .iter()
+            .find(|p| p.id == "xai")
+            .unwrap()
+            .last_tested_ok,
+        None
+    );
+    assert!(!manager.pending_oauth.read().contains_key("xai"));
     fs::remove_dir_all(root).unwrap();
 }

@@ -119,6 +119,141 @@ pub struct PendingOAuthSession {
     pub device_id: String,
     pub token_endpoint: String,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+}
+
+fn oauth_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn oauth_seconds_ms(body: &Value, key: &str, default: u64) -> u64 {
+    body.get(key)
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+        .saturating_mul(1000)
+}
+
+fn xai_https_field(body: &Value, key: &str) -> Option<url::Url> {
+    let url = url::Url::parse(body.get(key)?.as_str()?).ok()?;
+    (url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+struct XaiDeviceAuthorization {
+    verification_url: String,
+    prefilled: bool,
+    user_code: String,
+    device_code: String,
+    interval_ms: u64,
+    expires_ms: u64,
+}
+
+impl XaiDeviceAuthorization {
+    fn parse(body: &Value) -> Option<Self> {
+        let complete = xai_https_field(body, "verification_uri_complete");
+        let prefilled = complete.is_some();
+        let verification_url = complete.or_else(|| xai_https_field(body, "verification_uri"))?;
+        let nonempty = |key| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let user_code = if prefilled {
+            ""
+        } else {
+            nonempty("user_code")?
+        };
+        Some(Self {
+            verification_url: verification_url.into(),
+            prefilled,
+            user_code: user_code.into(),
+            device_code: nonempty("device_code")?.into(),
+            interval_ms: oauth_seconds_ms(body, "interval", 5),
+            expires_ms: oauth_seconds_ms(body, "expires_in", 900),
+        })
+    }
+}
+
+enum XaiPoll {
+    Pending,
+    SlowDown,
+    Retry,
+    Expired,
+    Denied,
+    Failed,
+    Authorized {
+        access: String,
+        refresh: String,
+        expires_ms: u64,
+    },
+}
+
+impl XaiPoll {
+    fn parse(response: Option<(reqwest::StatusCode, Option<Value>)>) -> Self {
+        let Some((status, body)) = response else {
+            return Self::Retry;
+        };
+        if status.as_u16() == 429 {
+            return Self::SlowDown;
+        }
+        if status.is_server_error() || status.as_u16() == 408 {
+            return Self::Retry;
+        }
+        let Some(body) = body else {
+            return Self::Failed;
+        };
+        match body.get("error") {
+            Some(error) => match error.as_str() {
+                Some("authorization_pending") => Self::Pending,
+                Some("slow_down") => Self::SlowDown,
+                Some("expired_token") => Self::Expired,
+                Some("access_denied") => Self::Denied,
+                Some("server_error" | "temporarily_unavailable") => Self::Retry,
+                _ => Self::Failed,
+            },
+            None if status.is_success() => {
+                match body
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(token) => Self::Authorized {
+                        access: token.into(),
+                        refresh: body["refresh_token"].as_str().unwrap_or_default().into(),
+                        expires_ms: oauth_seconds_ms(&body, "expires_in", 3600),
+                    },
+                    None => Self::Failed,
+                }
+            }
+            None => Self::Failed,
+        }
+    }
+
+    fn reply(&self) -> Option<Value> {
+        Some(match self {
+            Self::Pending => json!({"status": "pending"}),
+            Self::SlowDown => json!({"status": "slow_down"}),
+            Self::Retry => json!({"status": "retry"}),
+            Self::Expired => {
+                json!({"status": "expired", "error": "Grok sign-in expired. Try again."})
+            }
+            Self::Denied => {
+                json!({"status": "denied", "error": "Grok sign-in was declined. Try again if you meant to approve it."})
+            }
+            Self::Failed => {
+                json!({"status": "failed", "error": "Grok could not complete sign-in. Try again."})
+            }
+            Self::Authorized { .. } => return None,
+        })
+    }
 }
 
 pub struct ProviderManager {
@@ -128,6 +263,7 @@ pub struct ProviderManager {
     persist_lock: parking_lot::Mutex<()>,
     pub state: RwLock<ProvidersStateFile>,
     pub pending_oauth: RwLock<HashMap<String, PendingOAuthSession>>,
+    xai_oauth_generation: parking_lot::Mutex<u64>,
 }
 
 impl ProviderManager {
@@ -161,6 +297,7 @@ impl ProviderManager {
             config_path,
             state: RwLock::new(state),
             pending_oauth: RwLock::new(HashMap::new()),
+            xai_oauth_generation: parking_lot::Mutex::new(0),
         };
         mgr.persist();
         mgr
@@ -1034,9 +1171,16 @@ impl ProviderManager {
     }
 
     pub fn persist(&self) {
-        let _writer=self.persist_lock.lock();
-        if self.credential_load_failed {return;}
-        let st = self.state.read();
+        let _writer = self.persist_lock.lock();
+        if self.credential_load_failed {
+            return;
+        }
+        let result = self.write_state(&self.state.read());
+        *self.credential_error.write() = result.err();
+    }
+
+    // Call with persist_lock held; the candidate need not be published in memory yet.
+    fn write_state(&self, st: &ProvidersStateFile) -> Result<(), String> {
         let mut providers_disk = Vec::new();
         for p in &st.providers {
             let mut val = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
@@ -1059,11 +1203,10 @@ impl ProviderManager {
             "subagentModelUserSelected": st.subagent_model_user_selected,
             "providers": providers_disk,
         });
-        let result=crate::credentials::seal(&self.config_path,disk_json).and_then(|document| {
-            let bytes=serde_json::to_vec_pretty(&document).map_err(|e|e.to_string())?;
-            crate::storage::atomic_write(&self.config_path,&bytes).map_err(|e|e.to_string())
-        });
-        *self.credential_error.write()=result.err();
+        crate::credentials::seal(&self.config_path, disk_json).and_then(|document| {
+            let bytes = serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?;
+            crate::storage::atomic_write(&self.config_path, &bytes).map_err(|e| e.to_string())
+        })
     }
 
     pub fn get_public_state(&self) -> Value {
@@ -1590,28 +1733,58 @@ impl ProviderManager {
         }
     }
 
-    fn oauth_json(&self, attempt: u64, stage: &str, request: reqwest::blocking::RequestBuilder) -> Option<Value> {
+    fn oauth_json(
+        &self,
+        attempt: u64,
+        stage: &str,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Option<(reqwest::StatusCode, Option<Value>)> {
         let started = Instant::now();
         let response = match request.send() {
             Ok(response) => response,
             Err(error) => {
-                let category = if error.is_timeout() { "timeout" }
-                    else if error.is_connect() { "connect" } else { "transport" };
-                self.oauth_diagnostic("xai", attempt, stage, json!({
-                    "outcome": category, "durationMs": started.elapsed().as_millis() as u64,
-                }));
+                let category = if error.is_timeout() {
+                    "timeout"
+                } else if error.is_connect() {
+                    "connect"
+                } else {
+                    "transport"
+                };
+                self.oauth_diagnostic(
+                    "xai",
+                    attempt,
+                    stage,
+                    json!({
+                        "outcome": category, "durationMs": started.elapsed().as_millis() as u64,
+                    }),
+                );
                 return None;
             }
         };
         let status = response.status();
         let parsed = response.json::<Value>();
         // OAuth error descriptions can echo codes/tokens. Retain only known codes.
-        let oauth_error = match parsed.as_ref().ok().and_then(|v| v.get("error")).and_then(Value::as_str) {
-            Some(code @ ("authorization_pending" | "slow_down" | "access_denied" |
-                "expired_token" | "invalid_grant" | "invalid_client" | "invalid_request" |
-                "unsupported_grant_type" | "invalid_scope" | "server_error" |
-                "temporarily_unavailable")) => Some(code),
-            Some(_) => Some("unrecognized"), None => None,
+        let oauth_error = match parsed
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+        {
+            Some(
+                code @ ("authorization_pending"
+                | "slow_down"
+                | "access_denied"
+                | "expired_token"
+                | "invalid_grant"
+                | "invalid_client"
+                | "invalid_request"
+                | "unsupported_grant_type"
+                | "invalid_scope"
+                | "server_error"
+                | "temporarily_unavailable"),
+            ) => Some(code),
+            Some(_) => Some("unrecognized"),
+            None => None,
         };
         self.oauth_diagnostic("xai", attempt, stage, json!({
             "outcome": if !status.is_success() { "http_error" }
@@ -1620,9 +1793,7 @@ impl ProviderManager {
             "httpStatus": status.as_u16(), "oauthError": oauth_error, "jsonValid": parsed.is_ok(),
             "durationMs": started.elapsed().as_millis() as u64,
         }));
-        // Preserve the existing initiation/polling behavior; this change observes it.
-        if stage == "token_poll" && !status.is_success() { return None; }
-        parsed.ok()
+        Some((status, parsed.ok()))
     }
 
     fn generate_pkce() -> (String, String, String) {
@@ -1635,7 +1806,151 @@ impl ProviderManager {
         (verifier, challenge, state)
     }
 
-    /// Starts OpenAI Codex OAuth or xAI Grok OAuth (Device Code + Browser PKCE)
+    fn xai_oauth_client() -> Option<reqwest::blocking::Client> {
+        let builder = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(!cfg!(test));
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder.build().ok()
+    }
+
+    fn start_xai_oauth(
+        &self,
+        http: Option<&reqwest::blocking::Client>,
+        discovery_url: &str,
+        open_browser: bool,
+    ) -> Value {
+        let generation = self.begin_xai_oauth();
+        let now_ms = oauth_now_ms();
+        self.oauth_diagnostic(
+            "xai",
+            now_ms,
+            "start",
+            json!({
+                "clientReady": http.is_some(), "openBrowserRequested": open_browser,
+            }),
+        );
+        let Some(http) = http else {
+            return json!({"ok": false, "error": "Could not start Grok sign-in."});
+        };
+        let Some((_, Some(discovery))) = self
+            .oauth_json(now_ms, "discovery", http.get(discovery_url))
+            .filter(|(status, _)| status.is_success())
+        else {
+            return json!({"ok": false, "error": "Could not reach Grok’s sign-in service. Try again."});
+        };
+        let device_endpoint = xai_https_field(&discovery, "device_authorization_endpoint");
+        let token_endpoint = xai_https_field(&discovery, "token_endpoint");
+        self.oauth_diagnostic(
+            "xai",
+            now_ms,
+            "discovery_fields",
+            json!({
+                "deviceEndpointPresent": device_endpoint.is_some(),
+                "tokenEndpointPresent": token_endpoint.is_some(),
+            }),
+        );
+        let (Some(device_endpoint), Some(token_endpoint)) = (device_endpoint, token_endpoint)
+        else {
+            return json!({"ok": false, "error": "Grok returned incomplete sign-in settings. Try again."});
+        };
+        let Some((_, Some(device))) = self
+            .oauth_json(
+                now_ms,
+                "device_authorization",
+                http.post(device_endpoint).form(&[
+                    ("client_id", XAI_OAUTH_CLIENT_ID),
+                    ("scope", XAI_OAUTH_SCOPE),
+                ]),
+            )
+            .filter(|(status, _)| status.is_success())
+        else {
+            return json!({"ok": false, "error": "Grok could not start sign-in. Try again."});
+        };
+        self.accept_xai_device(device, token_endpoint, generation, now_ms, open_browser)
+    }
+
+    fn begin_xai_oauth(&self) -> u64 {
+        let mut generation = self.xai_oauth_generation.lock();
+        *generation += 1;
+        self.pending_oauth.write().remove("xai");
+        *generation
+    }
+
+    fn accept_xai_device(
+        &self,
+        device: Value,
+        token_endpoint: url::Url,
+        generation: u64,
+        now_ms: u64,
+        open_browser: bool,
+    ) -> Value {
+        let Some(device) = XaiDeviceAuthorization::parse(&device) else {
+            self.oauth_diagnostic(
+                "xai",
+                now_ms,
+                "initiation_result",
+                json!({"deviceResponseValid": false}),
+            );
+            return json!({"ok": false, "error": "Grok returned an incomplete sign-in link. Try again."});
+        };
+        self.oauth_diagnostic(
+            "xai",
+            now_ms,
+            "initiation_result",
+            json!({
+                "deviceResponseValid": true, "prefilled": device.prefilled,
+            }),
+        );
+        let state = Uuid::new_v4().simple().to_string();
+        let expires_at_ms = oauth_now_ms().saturating_add(device.expires_ms);
+        let session = PendingOAuthSession {
+            provider_id: "xai".into(),
+            pkce_verifier: String::new(),
+            pkce_challenge: String::new(),
+            state: state.clone(),
+            authorize_url: device.verification_url.clone(),
+            verification_url: device.verification_url.clone(),
+            user_code: device.user_code.clone(),
+            device_id: device.device_code,
+            token_endpoint: token_endpoint.to_string(),
+            created_at_ms: now_ms,
+            expires_at_ms,
+        };
+        {
+            let latest = self.xai_oauth_generation.lock();
+            if generation != *latest {
+                return json!({"ok": false, "error": "A newer Grok sign-in attempt has started."});
+            }
+            self.pending_oauth.write().insert("xai".into(), session);
+        }
+        if open_browser && !cfg!(test) && std::env::var("QUIXI_E2E_TEST").is_err() {
+            let spawned = std::process::Command::new("open")
+                .arg(&device.verification_url)
+                .spawn()
+                .is_ok();
+            self.oauth_diagnostic(
+                "xai",
+                now_ms,
+                "browser_launch",
+                json!({"processSpawned": spawned}),
+            );
+        }
+        json!({
+            "ok": true,
+            "providerId": "xai",
+            "userCode": if device.prefilled { None } else { Some(device.user_code) },
+            "verificationUrl": device.verification_url,
+            "authorizeUrl": device.verification_url,
+            "pollIntervalMs": device.interval_ms,
+            "expiresInMs": device.expires_ms,
+            "state": state,
+        })
+    }
+
+    /// Starts OpenAI Codex OAuth or the xAI Grok device flow.
     pub fn start_oauth(&self, body: &Value) -> Value {
         let provider_id = body
             .get("providerId")
@@ -1645,6 +1960,10 @@ impl ProviderManager {
             .get("openBrowser")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+
+        if provider_id == "xai" {
+            return self.start_xai_oauth(Self::xai_oauth_client().as_ref(), XAI_OAUTH_DISCOVERY_URL, open_browser);
+        }
 
         let (verifier, challenge, state) = Self::generate_pkce();
         let now_ms = SystemTime::now()
@@ -1656,109 +1975,6 @@ impl ProviderManager {
             .timeout(std::time::Duration::from_secs(6))
             .build()
             .ok();
-
-        if provider_id == "xai" {
-            self.oauth_diagnostic("xai", now_ms, "start", json!({
-                "clientReady": client.is_some(), "openBrowserRequested": open_browser,
-            }));
-            let mut device_response_valid = false;
-            // xAI Grok RFC 8628 Device Flow (from HexisPro core/auth/xai_oauth.py)
-            let mut verification_url = "https://accounts.x.ai/device".to_string();
-            let mut user_code = format!(
-                "{}-{}",
-                &Uuid::new_v4().simple().to_string().to_uppercase()[..4],
-                &Uuid::new_v4().simple().to_string().to_uppercase()[4..8]
-            );
-            let mut device_code = Uuid::new_v4().to_string();
-            let mut token_endpoint = "https://auth.x.ai/oauth/token".to_string();
-
-            if let Some(ref http) = client {
-                if let Some(disc) = self.oauth_json(now_ms, "discovery", http.get(XAI_OAUTH_DISCOVERY_URL)) {
-                    {
-                        let dev_ep = disc
-                            .get("device_authorization_endpoint")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        self.oauth_diagnostic("xai", now_ms, "discovery_fields", json!({
-                            "deviceEndpointPresent": !dev_ep.is_empty(),
-                            "tokenEndpointPresent": disc.get("token_endpoint").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
-                        }));
-                        if let Some(tok_ep) = disc.get("token_endpoint").and_then(|v| v.as_str()) {
-                            token_endpoint = tok_ep.to_string();
-                        }
-                        if !dev_ep.is_empty() {
-                            if let Some(code_json) = self.oauth_json(now_ms, "device_authorization", http
-                                .post(dev_ep)
-                                .form(&[
-                                    ("client_id", XAI_OAUTH_CLIENT_ID),
-                                    ("scope", XAI_OAUTH_SCOPE),
-                                ])
-                            ) {
-                                {
-                                    device_response_valid = ["user_code", "device_code"].iter().all(|key|
-                                        code_json.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
-                                        && code_json.get("verification_uri_complete").or_else(|| code_json.get("verification_uri"))
-                                            .and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-                                    if let Some(uc) =
-                                        code_json.get("user_code").and_then(|v| v.as_str())
-                                    {
-                                        user_code = uc.to_string();
-                                    }
-                                    if let Some(dc) =
-                                        code_json.get("device_code").and_then(|v| v.as_str())
-                                    {
-                                        device_code = dc.to_string();
-                                    }
-                                    if let Some(vu) = code_json
-                                        .get("verification_uri_complete")
-                                        .or_else(|| code_json.get("verification_uri"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        verification_url = vu.to_string();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            self.oauth_diagnostic("xai", now_ms, "initiation_result", json!({
-                "deviceResponseValid": device_response_valid,
-                "mayUseLocalFallbackCodes": !device_response_valid,
-            }));
-            let session = PendingOAuthSession {
-                provider_id: "xai".to_string(),
-                pkce_verifier: verifier,
-                pkce_challenge: challenge,
-                state: state.clone(),
-                authorize_url: verification_url.clone(),
-                verification_url: verification_url.clone(),
-                user_code: user_code.clone(),
-                device_id: device_code,
-                token_endpoint,
-                created_at_ms: now_ms,
-            };
-            self.pending_oauth
-                .write()
-                .insert("xai".to_string(), session);
-
-            if open_browser && std::env::var("QUIXI_E2E_TEST").is_err() {
-                let spawned = std::process::Command::new("open")
-                    .arg(&verification_url)
-                    .spawn().is_ok();
-                self.oauth_diagnostic("xai", now_ms, "browser_launch", json!({"processSpawned": spawned}));
-            }
-
-            return json!({
-                "ok": true,
-                "providerId": "xai",
-                "userCode": user_code,
-                "verificationUrl": verification_url,
-                "authorizeUrl": verification_url,
-                "state": state,
-            });
-        }
 
         // Default: OpenAI Codex OAuth (PKCE + Device Code from HexisPro core/auth/openai_codex.py)
         let authorize_url = format!(
@@ -1809,6 +2025,7 @@ impl ProviderManager {
             device_id: device_auth_id,
             token_endpoint: OPENAI_CODEX_TOKEN_URL.to_string(),
             created_at_ms: now_ms,
+            expires_at_ms: 0,
         };
         self.pending_oauth
             .write()
@@ -1831,11 +2048,188 @@ impl ProviderManager {
     }
 
     /// Polls device code status or completes PKCE code exchange for OpenAI Codex / xAI Grok
+    fn poll_xai_oauth(&self, body: &Value) -> Value {
+        let requested_state = body.get("state").and_then(Value::as_str);
+        let matches_request =
+            |session: &PendingOAuthSession| requested_state == Some(session.state.as_str());
+        if body.get("cancel").and_then(Value::as_bool) == Some(true) {
+            let mut sessions = self.pending_oauth.write();
+            if sessions.get("xai").is_some_and(matches_request) {
+                let session = sessions.remove("xai").unwrap();
+                self.oauth_diagnostic(
+                    "xai",
+                    session.created_at_ms,
+                    "poll_result",
+                    json!({"outcome": "cancelled"}),
+                );
+            }
+            return json!({"status": "cancelled"});
+        }
+
+        let session = self
+            .pending_oauth
+            .read()
+            .get("xai")
+            .filter(|s| matches_request(s))
+            .cloned();
+        let client = session
+            .as_ref()
+            .filter(|s| s.expires_at_ms > oauth_now_ms())
+            .and_then(|_| Self::xai_oauth_client());
+        let attempt = session.as_ref().map_or(0, |s| s.created_at_ms);
+        self.oauth_diagnostic("xai", attempt, "poll", json!({
+            "sessionPresent": session.is_some(), "clientReady": client.is_some(),
+            "sessionAgeMs": session.as_ref().map(|s| oauth_now_ms().saturating_sub(s.created_at_ms)),
+        }));
+        let Some(session) = session else {
+            return self.xai_poll_result(
+                attempt,
+                json!({"status": "expired", "error": "Sign-in is no longer active. Try again."}),
+            );
+        };
+
+        let result = if session.expires_at_ms <= oauth_now_ms() {
+            XaiPoll::Expired
+        } else {
+            let response = client.as_ref().and_then(|http| {
+                self.oauth_json(
+                    attempt,
+                    "token_poll",
+                    http.post(&session.token_endpoint).form(&[
+                        ("grant_type", XAI_DEVICE_GRANT_TYPE),
+                        ("client_id", XAI_OAUTH_CLIENT_ID),
+                        ("device_code", session.device_id.as_str()),
+                    ]),
+                )
+            });
+            XaiPoll::parse(response)
+        };
+
+        // A new start or cancellation during the HTTP exchange invalidates its result.
+        // Keep the attempt lock through a successful commit so a concurrent start or
+        // cancel cannot interleave between validating the attempt and saving its token.
+        let mut sessions = self.pending_oauth.write();
+        if !sessions.get("xai").is_some_and(matches_request) {
+            return self.xai_poll_result(
+                attempt,
+                json!({"status": "cancelled", "error": "Sign-in is no longer active. Try again."}),
+            );
+        }
+        let result = if session.expires_at_ms <= oauth_now_ms() {
+            XaiPoll::Expired
+        } else {
+            result
+        };
+        if !matches!(
+            result,
+            XaiPoll::Pending | XaiPoll::SlowDown | XaiPoll::Retry
+        ) {
+            sessions.remove("xai");
+        }
+        let reply = match result {
+            XaiPoll::Authorized {
+                access,
+                refresh,
+                expires_ms,
+            } => self.save_xai_oauth(attempt, access, refresh, expires_ms),
+            _ => result.reply().unwrap(),
+        };
+        drop(sessions);
+        self.xai_poll_result(attempt, reply)
+    }
+
+    fn xai_poll_result(&self, attempt: u64, reply: Value) -> Value {
+        self.oauth_diagnostic(
+            "xai",
+            attempt,
+            "poll_result",
+            json!({"outcome": reply["status"]}),
+        );
+        reply
+    }
+
+    fn save_xai_oauth(
+        &self,
+        attempt: u64,
+        access: String,
+        refresh: String,
+        expires_ms: u64,
+    ) -> Value {
+        const LABEL: &str = "SuperGrok / X Account (OAuth)";
+        self.oauth_diagnostic(
+            "xai",
+            attempt,
+            "token_response",
+            json!({
+                "accessTokenPresent": true, "refreshTokenPresent": !refresh.is_empty(),
+            }),
+        );
+        let outcome = {
+            let _writer = self.persist_lock.lock();
+            let mut current = self.state.write();
+            let mut candidate = current.clone();
+            if self.credential_load_failed {
+                "skipped_load_failed"
+            } else if let Some(entry) = candidate.providers.iter_mut().find(|p| p.id == "xai") {
+                entry.auth_mode = "oauth".into();
+                entry.oauth_access_token = access.clone();
+                entry.oauth_refresh_token = refresh;
+                entry.oauth_account_label = Some(LABEL.into());
+                entry.oauth_expires_ms = Some(oauth_now_ms().saturating_add(expires_ms));
+                entry.api_key_masked = format!("OAuth · {LABEL}");
+                entry.configured = true;
+                entry.last_tested_ok = None;
+                entry.last_latency_ms = None;
+                candidate.active_provider = "xai".into();
+                if !entry.selected_model.is_empty() {
+                    candidate.active_model = entry.selected_model.clone();
+                }
+                let error = self.write_state(&candidate).err();
+                let written = error.is_none();
+                *self.credential_error.write() = error;
+                if !written {
+                    "failed"
+                } else if !self.oauth_token_saved("xai", &access) {
+                    "read_back_failed"
+                } else {
+                    *current = candidate;
+                    "saved"
+                }
+            } else {
+                "failed"
+            }
+        };
+        let saved = outcome == "saved";
+        self.oauth_diagnostic(
+            "xai",
+            attempt,
+            "credential_persistence",
+            json!({
+                "outcome": outcome, "readBackVerified": saved,
+            }),
+        );
+        if !saved {
+            return json!({"status": "failed", "error": "Grok approved sign-in, but QuixiDesk couldn’t verify the saved credential. Try again."});
+        }
+        self.oauth_diagnostic(
+            "xai",
+            attempt,
+            "authorized",
+            json!({
+                "tokenReceived": true, "apiAuthenticationVerified": false,
+            }),
+        );
+        json!({"status": "authorized", "providerId": "xai", "accountLabel": LABEL, "state": self.get_public_state()})
+    }
+
     pub fn complete_or_poll_oauth(&self, body: &Value) -> Value {
         let provider_id = body
             .get("providerId")
             .and_then(|v| v.as_str())
             .unwrap_or("openai");
+        if provider_id == "xai" {
+            return self.poll_xai_oauth(body);
+        }
         let callback_input = body
             .get("callbackInput")
             .and_then(|v| v.as_str())
@@ -1966,26 +2360,6 @@ impl ProviderManager {
                         }
                     }
                 }
-            } else if provider_id == "xai" {
-                if let Some(ref http) = client {
-                    if let Some(tok_json) = self.oauth_json(sess.created_at_ms, "token_poll", http
-                        .post(&sess.token_endpoint)
-                        .form(&[
-                            ("grant_type", XAI_DEVICE_GRANT_TYPE),
-                            ("client_id", XAI_OAUTH_CLIENT_ID),
-                            ("device_code", sess.device_id.as_str()),
-                        ]))
-                    {
-                        self.oauth_diagnostic("xai", sess.created_at_ms, "token_response", json!({
-                            "accessTokenPresent": tok_json.get("access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
-                            "refreshTokenPresent": tok_json.get("refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
-                        }));
-                        if let Some(acc) = tok_json.get("access_token").and_then(Value::as_str) {
-                            let refr = tok_json.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
-                            token_acquired = Some((acc.to_string(), refr, "SuperGrok / X Account (OAuth)".to_string()));
-                        }
-                    }
-                }
             }
         }
 
@@ -2033,11 +2407,7 @@ impl ProviderManager {
         }
 
         if token_acquired.is_none() && force_complete && std::env::var("QUIXI_E2E_TEST").is_ok() {
-            let label = if provider_id == "xai" {
-                "SuperGrok / X Account (OAuth)"
-            } else {
-                "ChatGPT Plus/Pro (Codex OAuth)"
-            };
+            let label = "ChatGPT Plus/Pro (Codex OAuth)";
             token_acquired = Some((
                 format!("oauth_{}_{}", provider_id, Uuid::new_v4().simple()),
                 format!("refresh_{}", Uuid::new_v4().simple()),
@@ -2104,14 +2474,7 @@ impl ProviderManager {
             self.persist();
             // Verify the token survived encryption and disk persistence without
             // ever recording the token or a vault/filesystem error string.
-            let read_back_verified = fs::read(&self.config_path).ok()
-                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-                .and_then(|document| crate::credentials::open(&self.config_path, document).ok())
-                .and_then(|document| document.get("providers").and_then(Value::as_array).cloned())
-                .is_some_and(|providers| providers.iter().any(|entry|
-                    entry.get("id").and_then(Value::as_str) == Some(provider_id)
-                    && entry.get("oauthAccessToken").and_then(Value::as_str) == Some(access.as_str())
-                    && !access.is_empty()));
+            let read_back_verified = self.oauth_token_saved(provider_id, &access);
             self.oauth_diagnostic(provider_id, attempt, "credential_persistence", json!({
                 "outcome": if self.credential_load_failed { "skipped_load_failed" }
                     else if self.credential_error.read().is_some() { "failed" }
@@ -2135,6 +2498,21 @@ impl ProviderManager {
             "status": "pending",
             "providerId": provider_id,
         })
+    }
+
+    fn oauth_token_saved(&self, provider_id: &str, access: &str) -> bool {
+        fs::read(&self.config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|document| crate::credentials::open(&self.config_path, document).ok())
+            .and_then(|document| document.get("providers").and_then(Value::as_array).cloned())
+            .is_some_and(|providers| {
+                providers.iter().any(|entry| {
+                    entry.get("id").and_then(Value::as_str) == Some(provider_id)
+                        && entry.get("oauthAccessToken").and_then(Value::as_str) == Some(access)
+                        && !access.is_empty()
+                })
+            })
     }
 
     /// Extracts `chatgpt_account_id` from an OpenAI Codex OAuth JWT access token.
