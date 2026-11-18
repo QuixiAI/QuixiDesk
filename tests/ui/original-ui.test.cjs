@@ -994,11 +994,13 @@ for (const providerId of ["custom", "openrouter"])
       await f.click("Configure");
       assert.equal(f.w.document.querySelector('[placeholder="Model ID"]'), null);
       assert.equal(f.w.document.querySelector('[aria-label="Model"]'), null);
+      if (providerId === "openrouter") f.w.document.querySelector('input[type="password"]').value = "fixture-key";
       await f.click("Save & use provider");
       const save = f.calls.find((c) => c.body?.refreshModels);
       assert.ok(save);
       assert.equal(save.body.selectedModel, undefined);
       assert.equal(save.body.refreshModels, true);
+      assert.equal(save.body.apiKey, providerId === "openrouter" ? "fixture-key" : undefined);
       await f.click("Close dialog");
       await f.click("New task");
       await f.click("Choose model");
