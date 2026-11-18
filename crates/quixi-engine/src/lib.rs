@@ -2714,7 +2714,7 @@ impl QuixiEngine {
         }
         if clean_path == "/api/quixi/providers/oauth/poll" {
             let res = self.provider_manager.complete_or_poll_oauth(&body_json);
-            if body_json["providerId"] != "xai" || res["status"] == "authorized" {
+            if res["status"] == "authorized" {
                 self.sync_sessions_to_connected_models();
             }
             return Self::json_resp(200, &res);

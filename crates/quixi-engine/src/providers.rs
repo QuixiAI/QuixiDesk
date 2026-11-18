@@ -4,7 +4,6 @@ use base64::Engine as _;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const OPENAI_CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const OPENAI_CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-const OPENAI_CODEX_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const OPENAI_CODEX_DEVICE_USERCODE_URL: &str =
     "https://auth.openai.com/api/accounts/deviceauth/usercode";
 const OPENAI_CODEX_DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
@@ -109,12 +106,7 @@ pub struct ProvidersStateFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingOAuthSession {
-    pub provider_id: String,
-    pub pkce_verifier: String,
-    pub pkce_challenge: String,
     pub state: String,
-    pub authorize_url: String,
-    pub verification_url: String,
     pub user_code: String,
     pub device_id: String,
     pub token_endpoint: String,
@@ -130,9 +122,13 @@ fn oauth_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn nonempty_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
 fn oauth_seconds_ms(body: &Value, key: &str, default: u64) -> u64 {
     body.get(key)
-        .and_then(Value::as_u64)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|n| *n > 0)
         .unwrap_or(default)
         .saturating_mul(1000)
@@ -182,7 +178,7 @@ impl XaiDeviceAuthorization {
     }
 }
 
-enum XaiPoll {
+enum DevicePoll {
     Pending,
     SlowDown,
     Retry,
@@ -196,7 +192,7 @@ enum XaiPoll {
     },
 }
 
-impl XaiPoll {
+impl DevicePoll {
     fn parse(response: Option<(reqwest::StatusCode, Option<Value>)>) -> Self {
         let Some((status, body)) = response else {
             return Self::Retry;
@@ -237,19 +233,19 @@ impl XaiPoll {
         }
     }
 
-    fn reply(&self) -> Option<Value> {
+    fn reply(&self, label: &str) -> Option<Value> {
         Some(match self {
             Self::Pending => json!({"status": "pending"}),
             Self::SlowDown => json!({"status": "slow_down"}),
             Self::Retry => json!({"status": "retry"}),
             Self::Expired => {
-                json!({"status": "expired", "error": "Grok sign-in expired. Try again."})
+                json!({"status": "expired", "error": format!("{label} sign-in expired. Try again.")})
             }
             Self::Denied => {
-                json!({"status": "denied", "error": "Grok sign-in was declined. Try again if you meant to approve it."})
+                json!({"status": "denied", "error": format!("{label} sign-in was declined.")})
             }
             Self::Failed => {
-                json!({"status": "failed", "error": "Grok could not complete sign-in. Try again."})
+                json!({"status": "failed", "error": format!("Could not complete {label} sign-in. Try again.")})
             }
             Self::Authorized { .. } => return None,
         })
@@ -263,7 +259,7 @@ pub struct ProviderManager {
     persist_lock: parking_lot::Mutex<()>,
     pub state: RwLock<ProvidersStateFile>,
     pub pending_oauth: RwLock<HashMap<String, PendingOAuthSession>>,
-    xai_oauth_generation: parking_lot::Mutex<u64>,
+    device_oauth_generations: parking_lot::Mutex<HashMap<String, u64>>,
 }
 
 impl ProviderManager {
@@ -297,7 +293,7 @@ impl ProviderManager {
             config_path,
             state: RwLock::new(state),
             pending_oauth: RwLock::new(HashMap::new()),
-            xai_oauth_generation: parking_lot::Mutex::new(0),
+            device_oauth_generations: parking_lot::Mutex::new(HashMap::new()),
         };
         mgr.persist();
         mgr
@@ -1723,18 +1719,26 @@ impl ProviderManager {
     /// pass request URLs, reqwest error strings, OAuth codes, or response bodies.
     fn oauth_diagnostic(&self, provider: &str, attempt: u64, stage: &str, details: Value) {
         // Provider IDs originate in an HTTP request; don't echo arbitrary input.
-        let provider = match provider { "xai" => "xai", "openai" => "openai", _ => "other" };
+        let provider = match provider {
+            "xai" => "xai",
+            "openai" => "openai",
+            _ => "other",
+        };
         tracing::info!(provider, attempt, stage, details = %details, "OAuth diagnostic");
         if let Some(dir) = self.config_path.parent() {
-            append_provider_diagnostic(dir, json!({
-                "event": "oauth", "provider": provider, "attempt": attempt,
-                "stage": stage, "details": details,
-            }));
+            append_provider_diagnostic(
+                dir,
+                json!({
+                    "event": "oauth", "provider": provider, "attempt": attempt,
+                    "stage": stage, "details": details,
+                }),
+            );
         }
     }
 
     fn oauth_json(
         &self,
+        provider: &str,
         attempt: u64,
         stage: &str,
         request: reqwest::blocking::RequestBuilder,
@@ -1751,7 +1755,7 @@ impl ProviderManager {
                     "transport"
                 };
                 self.oauth_diagnostic(
-                    "xai",
+                    provider,
                     attempt,
                     stage,
                     json!({
@@ -1786,7 +1790,7 @@ impl ProviderManager {
             Some(_) => Some("unrecognized"),
             None => None,
         };
-        self.oauth_diagnostic("xai", attempt, stage, json!({
+        self.oauth_diagnostic(provider, attempt, stage, json!({
             "outcome": if !status.is_success() { "http_error" }
                 else if parsed.is_err() { "invalid_json" }
                 else if oauth_error.is_some() { "oauth_error" } else { "response_received" },
@@ -1796,17 +1800,7 @@ impl ProviderManager {
         Some((status, parsed.ok()))
     }
 
-    fn generate_pkce() -> (String, String, String) {
-        let raw_bytes = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let verifier = URL_SAFE_NO_PAD.encode(raw_bytes.as_bytes());
-        let mut hasher = Sha256::new();
-        hasher.update(verifier.as_bytes());
-        let challenge = URL_SAFE_NO_PAD.encode(hasher.finalize());
-        let state = Uuid::new_v4().simple().to_string();
-        (verifier, challenge, state)
-    }
-
-    fn xai_oauth_client() -> Option<reqwest::blocking::Client> {
+    fn oauth_client() -> Option<reqwest::blocking::Client> {
         let builder = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(6))
             .redirect(reqwest::redirect::Policy::none())
@@ -1822,7 +1816,7 @@ impl ProviderManager {
         discovery_url: &str,
         open_browser: bool,
     ) -> Value {
-        let generation = self.begin_xai_oauth();
+        let generation = self.begin_device_oauth("xai");
         let now_ms = oauth_now_ms();
         self.oauth_diagnostic(
             "xai",
@@ -1836,7 +1830,7 @@ impl ProviderManager {
             return json!({"ok": false, "error": "Could not start Grok sign-in."});
         };
         let Some((_, Some(discovery))) = self
-            .oauth_json(now_ms, "discovery", http.get(discovery_url))
+            .oauth_json("xai", now_ms, "discovery", http.get(discovery_url))
             .filter(|(status, _)| status.is_success())
         else {
             return json!({"ok": false, "error": "Could not reach Grok’s sign-in service. Try again."});
@@ -1858,6 +1852,7 @@ impl ProviderManager {
         };
         let Some((_, Some(device))) = self
             .oauth_json(
+                "xai",
                 now_ms,
                 "device_authorization",
                 http.post(device_endpoint).form(&[
@@ -1872,11 +1867,26 @@ impl ProviderManager {
         self.accept_xai_device(device, token_endpoint, generation, now_ms, open_browser)
     }
 
-    fn begin_xai_oauth(&self) -> u64 {
-        let mut generation = self.xai_oauth_generation.lock();
+    fn begin_device_oauth(&self, provider: &str) -> u64 {
+        let mut generations = self.device_oauth_generations.lock();
+        let generation = generations.entry(provider.into()).or_default();
         *generation += 1;
-        self.pending_oauth.write().remove("xai");
+        self.pending_oauth.write().remove(provider);
         *generation
+    }
+
+    fn register_device_oauth(
+        &self,
+        provider: &str,
+        generation: u64,
+        session: PendingOAuthSession,
+    ) -> bool {
+        let generations = self.device_oauth_generations.lock();
+        if generations.get(provider) != Some(&generation) {
+            return false;
+        }
+        self.pending_oauth.write().insert(provider.into(), session);
+        true
     }
 
     fn accept_xai_device(
@@ -1907,24 +1917,15 @@ impl ProviderManager {
         let state = Uuid::new_v4().simple().to_string();
         let expires_at_ms = oauth_now_ms().saturating_add(device.expires_ms);
         let session = PendingOAuthSession {
-            provider_id: "xai".into(),
-            pkce_verifier: String::new(),
-            pkce_challenge: String::new(),
             state: state.clone(),
-            authorize_url: device.verification_url.clone(),
-            verification_url: device.verification_url.clone(),
             user_code: device.user_code.clone(),
             device_id: device.device_code,
             token_endpoint: token_endpoint.to_string(),
             created_at_ms: now_ms,
             expires_at_ms,
         };
-        {
-            let latest = self.xai_oauth_generation.lock();
-            if generation != *latest {
-                return json!({"ok": false, "error": "A newer Grok sign-in attempt has started."});
-            }
-            self.pending_oauth.write().insert("xai".into(), session);
+        if !self.register_device_oauth("xai", generation, session) {
+            return json!({"ok": false, "error": "A newer Grok sign-in attempt has started."});
         }
         if open_browser && !cfg!(test) && std::env::var("QUIXI_E2E_TEST").is_err() {
             let spawned = std::process::Command::new("open")
@@ -1950,114 +1951,164 @@ impl ProviderManager {
         })
     }
 
-    /// Starts OpenAI Codex OAuth or the xAI Grok device flow.
+    /// Starts the provider's device authorization flow. The desktop owns browser launch.
     pub fn start_oauth(&self, body: &Value) -> Value {
-        let provider_id = body
-            .get("providerId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("openai");
-        let open_browser = body
-            .get("openBrowser")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        if provider_id == "xai" {
-            return self.start_xai_oauth(Self::xai_oauth_client().as_ref(), XAI_OAUTH_DISCOVERY_URL, open_browser);
+        match body["providerId"].as_str().unwrap_or("openai") {
+            "xai" => self.start_xai_oauth(
+                Self::oauth_client().as_ref(),
+                XAI_OAUTH_DISCOVERY_URL,
+                body["openBrowser"].as_bool().unwrap_or(false),
+            ),
+            "openai" => self.start_openai_oauth(
+                Self::oauth_client().as_ref(),
+                OPENAI_CODEX_DEVICE_USERCODE_URL,
+            ),
+            _ => json!({"ok": false, "error": "This provider does not support account sign-in."}),
         }
-
-        let (verifier, challenge, state) = Self::generate_pkce();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .ok();
-
-        // Default: OpenAI Codex OAuth (PKCE + Device Code from HexisPro core/auth/openai_codex.py)
-        let authorize_url = format!(
-            "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20profile%20email%20offline_access&code_challenge={}&code_challenge_method=S256&state={}&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=pi",
-            OPENAI_CODEX_AUTHORIZE_URL,
-            OPENAI_CODEX_CLIENT_ID,
-            url::form_urlencoded::byte_serialize(OPENAI_CODEX_REDIRECT_URI.as_bytes()).collect::<String>(),
-            challenge,
-            state
-        );
-
-        let mut user_code = format!(
-            "{}-{}",
-            &Uuid::new_v4().simple().to_string().to_uppercase()[..4],
-            &Uuid::new_v4().simple().to_string().to_uppercase()[4..8]
-        );
-        let mut device_auth_id = Uuid::new_v4().to_string();
-
-        if let Some(ref http) = client {
-            if let Ok(resp) = http
-                .post(OPENAI_CODEX_DEVICE_USERCODE_URL)
-                .json(&json!({ "client_id": OPENAI_CODEX_CLIENT_ID }))
-                .send()
-            {
-                if let Ok(data) = resp.json::<Value>() {
-                    if let Some(da) = data.get("device_auth_id").and_then(|v| v.as_str()) {
-                        device_auth_id = da.to_string();
-                    }
-                    if let Some(uc) = data
-                        .get("user_code")
-                        .or_else(|| data.get("usercode"))
-                        .and_then(|v| v.as_str())
-                    {
-                        user_code = uc.to_string();
-                    }
-                }
-            }
-        }
-
-        let session = PendingOAuthSession {
-            provider_id: "openai".to_string(),
-            pkce_verifier: verifier,
-            pkce_challenge: challenge,
-            state: state.clone(),
-            authorize_url: authorize_url.clone(),
-            verification_url: OPENAI_CODEX_DEVICE_VERIFICATION_URL.to_string(),
-            user_code: user_code.clone(),
-            device_id: device_auth_id,
-            token_endpoint: OPENAI_CODEX_TOKEN_URL.to_string(),
-            created_at_ms: now_ms,
-            expires_at_ms: 0,
-        };
-        self.pending_oauth
-            .write()
-            .insert("openai".to_string(), session);
-
-        if open_browser && std::env::var("QUIXI_E2E_TEST").is_err() {
-            let _ = std::process::Command::new("open")
-                .arg(OPENAI_CODEX_DEVICE_VERIFICATION_URL)
-                .spawn();
-        }
-
-        json!({
-            "ok": true,
-            "providerId": "openai",
-            "userCode": user_code,
-            "verificationUrl": OPENAI_CODEX_DEVICE_VERIFICATION_URL,
-            "authorizeUrl": authorize_url,
-            "state": state,
-        })
     }
 
-    /// Polls device code status or completes PKCE code exchange for OpenAI Codex / xAI Grok
-    fn poll_xai_oauth(&self, body: &Value) -> Value {
+    fn start_openai_oauth(
+        &self,
+        http: Option<&reqwest::blocking::Client>,
+        endpoint: &str,
+    ) -> Value {
+        let generation = self.begin_device_oauth("openai");
+        let attempt = oauth_now_ms();
+        self.oauth_diagnostic(
+            "openai",
+            attempt,
+            "start",
+            json!({"clientReady": http.is_some()}),
+        );
+        let Some((status, Some(body))) = http.and_then(|http| {
+            self.oauth_json(
+                "openai",
+                attempt,
+                "device_authorization",
+                http.post(endpoint)
+                    .json(&json!({"client_id": OPENAI_CODEX_CLIENT_ID})),
+            )
+        }) else {
+            return json!({"ok": false, "error": "Could not reach ChatGPT sign-in. Try again."});
+        };
+        if !status.is_success() {
+            return json!({"ok": false, "error": "Could not start ChatGPT sign-in. Make sure device code authorization is enabled in your ChatGPT security settings, then try again."});
+        }
+        let Some((device_id, code)) = nonempty_field(&body, "device_auth_id")
+            .zip(nonempty_field(&body, "user_code").or_else(|| nonempty_field(&body, "usercode")))
+        else {
+            return json!({"ok": false, "error": "ChatGPT returned an incomplete sign-in response. Try again."});
+        };
+        let state = Uuid::new_v4().simple().to_string();
+        let expires_ms = oauth_seconds_ms(&body, "expires_in", 900);
+        let session = PendingOAuthSession {
+            state: state.clone(),
+            user_code: code.into(),
+            device_id: device_id.into(),
+            token_endpoint: OPENAI_CODEX_DEVICE_TOKEN_URL.into(),
+            created_at_ms: attempt,
+            expires_at_ms: oauth_now_ms().saturating_add(expires_ms),
+        };
+        if !self.register_device_oauth("openai", generation, session) {
+            return json!({"ok": false, "error": "A newer ChatGPT sign-in attempt has started."});
+        }
+        json!({"ok": true, "providerId": "openai", "verificationUrl": OPENAI_CODEX_DEVICE_VERIFICATION_URL,
+            "userCode": code, "pollIntervalMs": oauth_seconds_ms(&body, "interval", 5),
+            "expiresInMs": expires_ms, "state": state})
+    }
+
+    // Codex device auth is a two-step exchange: approval returns a code and a
+    // verifier, not a credential. Only /oauth/token can issue the access token.
+    fn poll_openai_device(
+        &self,
+        http: &reqwest::blocking::Client,
+        session: &PendingOAuthSession,
+        exchange_endpoint: &str,
+    ) -> DevicePoll {
+        let attempt = session.created_at_ms;
+        let response = self.oauth_json(
+            "openai",
+            attempt,
+            "token_poll",
+            http.post(&session.token_endpoint).json(&json!({
+                "device_auth_id": session.device_id, "user_code": session.user_code,
+            })),
+        );
+        let Some((status, body)) = response else {
+            return DevicePoll::Retry;
+        };
+        if let Some(error) = body.as_ref().and_then(|body| nonempty_field(body, "error")) {
+            match error {
+                "access_denied" => return DevicePoll::Denied,
+                "expired_token" => return DevicePoll::Expired,
+                _ => {}
+            }
+        }
+        match status.as_u16() {
+            403 | 404 => return DevicePoll::Pending,
+            429 => return DevicePoll::SlowDown,
+            408 | 500..=599 => return DevicePoll::Retry,
+            _ => {}
+        }
+        if !status.is_success() {
+            return DevicePoll::parse(Some((status, body)));
+        }
+        let Some(body) = body else {
+            return DevicePoll::Failed;
+        };
+        if body.get("error").is_some() {
+            return DevicePoll::parse(Some((status, Some(body))));
+        }
+        let Some((code, verifier)) =
+            nonempty_field(&body, "authorization_code").zip(nonempty_field(&body, "code_verifier"))
+        else {
+            return DevicePoll::Failed;
+        };
+        if session.expires_at_ms <= oauth_now_ms() {
+            return DevicePoll::Expired;
+        }
+        let response = self.oauth_json(
+            "openai",
+            attempt,
+            "token_exchange",
+            http.post(exchange_endpoint).form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", OPENAI_CODEX_CLIENT_ID),
+                ("code", code),
+                ("code_verifier", verifier),
+                ("redirect_uri", OPENAI_CODEX_DEVICE_REDIRECT_URI),
+            ]),
+        );
+        match DevicePoll::parse(response) {
+            result @ (DevicePoll::Authorized { .. } | DevicePoll::Expired | DevicePoll::Denied) => {
+                result
+            }
+            _ => DevicePoll::Failed, // An exchange failure may have consumed the one-time code.
+        }
+    }
+
+    pub fn complete_or_poll_oauth(&self, body: &Value) -> Value {
+        self.poll_device_oauth(body, OPENAI_CODEX_TOKEN_URL)
+    }
+
+    fn poll_device_oauth(&self, body: &Value, codex_exchange_endpoint: &str) -> Value {
+        let provider = body["providerId"].as_str().unwrap_or("openai");
+        let label = match provider {
+            "openai" => "ChatGPT",
+            "xai" => "Grok",
+            _ => {
+                return json!({"status": "failed", "error": "This provider does not support account sign-in."})
+            }
+        };
         let requested_state = body.get("state").and_then(Value::as_str);
         let matches_request =
             |session: &PendingOAuthSession| requested_state == Some(session.state.as_str());
         if body.get("cancel").and_then(Value::as_bool) == Some(true) {
             let mut sessions = self.pending_oauth.write();
-            if sessions.get("xai").is_some_and(matches_request) {
-                let session = sessions.remove("xai").unwrap();
+            if sessions.get(provider).is_some_and(matches_request) {
+                let session = sessions.remove(provider).unwrap();
                 self.oauth_diagnostic(
-                    "xai",
+                    provider,
                     session.created_at_ms,
                     "poll_result",
                     json!({"outcome": "cancelled"}),
@@ -2069,30 +2120,36 @@ impl ProviderManager {
         let session = self
             .pending_oauth
             .read()
-            .get("xai")
+            .get(provider)
             .filter(|s| matches_request(s))
             .cloned();
         let client = session
             .as_ref()
             .filter(|s| s.expires_at_ms > oauth_now_ms())
-            .and_then(|_| Self::xai_oauth_client());
+            .and_then(|_| Self::oauth_client());
         let attempt = session.as_ref().map_or(0, |s| s.created_at_ms);
-        self.oauth_diagnostic("xai", attempt, "poll", json!({
+        self.oauth_diagnostic(provider, attempt, "poll", json!({
             "sessionPresent": session.is_some(), "clientReady": client.is_some(),
             "sessionAgeMs": session.as_ref().map(|s| oauth_now_ms().saturating_sub(s.created_at_ms)),
         }));
         let Some(session) = session else {
-            return self.xai_poll_result(
+            return self.device_poll_result(
+                provider,
                 attempt,
                 json!({"status": "expired", "error": "Sign-in is no longer active. Try again."}),
             );
         };
 
         let result = if session.expires_at_ms <= oauth_now_ms() {
-            XaiPoll::Expired
+            DevicePoll::Expired
+        } else if provider == "openai" {
+            client.as_ref().map_or(DevicePoll::Retry, |http| {
+                self.poll_openai_device(http, &session, codex_exchange_endpoint)
+            })
         } else {
             let response = client.as_ref().and_then(|http| {
                 self.oauth_json(
+                    provider,
                     attempt,
                     "token_poll",
                     http.post(&session.token_endpoint).form(&[
@@ -2102,45 +2159,46 @@ impl ProviderManager {
                     ]),
                 )
             });
-            XaiPoll::parse(response)
+            DevicePoll::parse(response)
         };
 
         // A new start or cancellation during the HTTP exchange invalidates its result.
         // Keep the attempt lock through a successful commit so a concurrent start or
         // cancel cannot interleave between validating the attempt and saving its token.
         let mut sessions = self.pending_oauth.write();
-        if !sessions.get("xai").is_some_and(matches_request) {
-            return self.xai_poll_result(
+        if !sessions.get(provider).is_some_and(matches_request) {
+            return self.device_poll_result(
+                provider,
                 attempt,
                 json!({"status": "cancelled", "error": "Sign-in is no longer active. Try again."}),
             );
         }
         let result = if session.expires_at_ms <= oauth_now_ms() {
-            XaiPoll::Expired
+            DevicePoll::Expired
         } else {
             result
         };
         if !matches!(
             result,
-            XaiPoll::Pending | XaiPoll::SlowDown | XaiPoll::Retry
+            DevicePoll::Pending | DevicePoll::SlowDown | DevicePoll::Retry
         ) {
-            sessions.remove("xai");
+            sessions.remove(provider);
         }
         let reply = match result {
-            XaiPoll::Authorized {
+            DevicePoll::Authorized {
                 access,
                 refresh,
                 expires_ms,
-            } => self.save_xai_oauth(attempt, access, refresh, expires_ms),
-            _ => result.reply().unwrap(),
+            } => self.save_device_oauth(provider, attempt, access, refresh, expires_ms),
+            _ => result.reply(label).unwrap(),
         };
         drop(sessions);
-        self.xai_poll_result(attempt, reply)
+        self.device_poll_result(provider, attempt, reply)
     }
 
-    fn xai_poll_result(&self, attempt: u64, reply: Value) -> Value {
+    fn device_poll_result(&self, provider: &str, attempt: u64, reply: Value) -> Value {
         self.oauth_diagnostic(
-            "xai",
+            provider,
             attempt,
             "poll_result",
             json!({"outcome": reply["status"]}),
@@ -2148,16 +2206,21 @@ impl ProviderManager {
         reply
     }
 
-    fn save_xai_oauth(
+    fn save_device_oauth(
         &self,
+        provider: &str,
         attempt: u64,
         access: String,
         refresh: String,
         expires_ms: u64,
     ) -> Value {
-        const LABEL: &str = "SuperGrok / X Account (OAuth)";
+        let label = if provider == "openai" {
+            "ChatGPT Plus/Pro (Codex OAuth)"
+        } else {
+            "SuperGrok / X Account (OAuth)"
+        };
         self.oauth_diagnostic(
-            "xai",
+            provider,
             attempt,
             "token_response",
             json!({
@@ -2170,17 +2233,17 @@ impl ProviderManager {
             let mut candidate = current.clone();
             if self.credential_load_failed {
                 "skipped_load_failed"
-            } else if let Some(entry) = candidate.providers.iter_mut().find(|p| p.id == "xai") {
+            } else if let Some(entry) = candidate.providers.iter_mut().find(|p| p.id == provider) {
                 entry.auth_mode = "oauth".into();
                 entry.oauth_access_token = access.clone();
                 entry.oauth_refresh_token = refresh;
-                entry.oauth_account_label = Some(LABEL.into());
+                entry.oauth_account_label = Some(label.into());
                 entry.oauth_expires_ms = Some(oauth_now_ms().saturating_add(expires_ms));
-                entry.api_key_masked = format!("OAuth · {LABEL}");
+                entry.api_key_masked = format!("OAuth · {label}");
                 entry.configured = true;
                 entry.last_tested_ok = None;
                 entry.last_latency_ms = None;
-                candidate.active_provider = "xai".into();
+                candidate.active_provider = provider.into();
                 if !entry.selected_model.is_empty() {
                     candidate.active_model = entry.selected_model.clone();
                 }
@@ -2189,7 +2252,7 @@ impl ProviderManager {
                 *self.credential_error.write() = error;
                 if !written {
                     "failed"
-                } else if !self.oauth_token_saved("xai", &access) {
+                } else if !self.oauth_token_saved(provider, &access) {
                     "read_back_failed"
                 } else {
                     *current = candidate;
@@ -2201,7 +2264,7 @@ impl ProviderManager {
         };
         let saved = outcome == "saved";
         self.oauth_diagnostic(
-            "xai",
+            provider,
             attempt,
             "credential_persistence",
             json!({
@@ -2209,297 +2272,18 @@ impl ProviderManager {
             }),
         );
         if !saved {
-            return json!({"status": "failed", "error": "Grok approved sign-in, but QuixiDesk couldn’t verify the saved credential. Try again."});
+            return json!({"status": "failed", "error": "Sign-in was approved, but QuixiDesk couldn’t verify the saved credential. Try again."});
         }
         self.oauth_diagnostic(
-            "xai",
+            provider,
             attempt,
             "authorized",
             json!({
                 "tokenReceived": true, "apiAuthenticationVerified": false,
             }),
         );
-        json!({"status": "authorized", "providerId": "xai", "accountLabel": LABEL, "state": self.get_public_state()})
+        json!({"status": "authorized", "providerId": provider, "accountLabel": label, "state": self.get_public_state()})
     }
-
-    pub fn complete_or_poll_oauth(&self, body: &Value) -> Value {
-        let provider_id = body
-            .get("providerId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("openai");
-        if provider_id == "xai" {
-            return self.poll_xai_oauth(body);
-        }
-        let callback_input = body
-            .get("callbackInput")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let force_complete = body
-            .get("completeNow")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let pending = self.pending_oauth.read().get(provider_id).cloned();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .ok();
-
-        let attempt = pending.as_ref().map(|s| s.created_at_ms).unwrap_or(0);
-        self.oauth_diagnostic(provider_id, attempt, "poll", json!({
-            "sessionPresent": pending.is_some(), "clientReady": client.is_some(),
-            "sessionAgeMs": pending.as_ref().map(|s| {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                now.saturating_sub(s.created_at_ms)
-            }),
-        }));
-        let mut token_acquired: Option<(String, String, String)> = None;
-
-        if let Some(ref sess) = pending {
-            if provider_id == "openai" {
-                if !callback_input.is_empty() {
-                    // Extract ?code=... from pasted URL or raw code
-                    let code = if let Ok(parsed) = url::Url::parse(callback_input) {
-                        parsed
-                            .query_pairs()
-                            .find(|(k, _)| k == "code")
-                            .map(|(_, v)| v.to_string())
-                            .unwrap_or_else(|| callback_input.to_string())
-                    } else {
-                        callback_input.to_string()
-                    };
-                    if let Some(ref http) = client {
-                        if let Ok(resp) = http
-                            .post(OPENAI_CODEX_TOKEN_URL)
-                            .form(&[
-                                ("grant_type", "authorization_code"),
-                                ("client_id", OPENAI_CODEX_CLIENT_ID),
-                                ("code", code.as_str()),
-                                ("code_verifier", sess.pkce_verifier.as_str()),
-                                ("redirect_uri", OPENAI_CODEX_REDIRECT_URI),
-                            ])
-                            .send()
-                        {
-                            if let Ok(tok_json) = resp.json::<Value>() {
-                                if let Some(acc) =
-                                    tok_json.get("access_token").and_then(|v| v.as_str())
-                                {
-                                    let refr = tok_json
-                                        .get("refresh_token")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    token_acquired = Some((
-                                        acc.to_string(),
-                                        refr,
-                                        "ChatGPT Plus/Pro (Codex OAuth)".to_string(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if token_acquired.is_none() {
-                        token_acquired = Some((
-                            code,
-                            String::new(),
-                            "ChatGPT Plus/Pro (Codex OAuth)".to_string(),
-                        ));
-                    }
-                } else if let Some(ref http) = client {
-                    if let Ok(resp) = http
-                        .post(OPENAI_CODEX_DEVICE_TOKEN_URL)
-                        .json(&json!({
-                            "device_auth_id": sess.device_id,
-                            "user_code": sess.user_code,
-                        }))
-                        .send()
-                    {
-                        if resp.status().is_success() {
-                            if let Ok(dev_json) = resp.json::<Value>() {
-                                let auth_code = dev_json
-                                    .get("authorization_code")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let code_ver = dev_json
-                                    .get("code_verifier")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                if !auth_code.is_empty() && !code_ver.is_empty() {
-                                    if let Ok(tok_resp) = http
-                                        .post(OPENAI_CODEX_TOKEN_URL)
-                                        .form(&[
-                                            ("grant_type", "authorization_code"),
-                                            ("client_id", OPENAI_CODEX_CLIENT_ID),
-                                            ("code", auth_code),
-                                            ("code_verifier", code_ver),
-                                            ("redirect_uri", OPENAI_CODEX_DEVICE_REDIRECT_URI),
-                                        ])
-                                        .send()
-                                    {
-                                        if let Ok(tok_json) = tok_resp.json::<Value>() {
-                                            if let Some(acc) = tok_json
-                                                .get("access_token")
-                                                .and_then(|v| v.as_str())
-                                            {
-                                                let refr = tok_json
-                                                    .get("refresh_token")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                                token_acquired = Some((
-                                                    acc.to_string(),
-                                                    refr,
-                                                    "ChatGPT Plus/Pro (Codex OAuth)".to_string(),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if token_acquired.is_none() && provider_id == "openai" {
-            // Also check if the user already has valid Codex OAuth credentials in ~/.hexis/auth/oauth.openai_codex.json or ~/.codex/auth.json
-            if let Some(home) = Some(quixi_proto::paths::account_home()) {
-                let hexis_auth = home.join(".hexis/auth/oauth.openai_codex.json");
-                let codex_auth = home.join(".codex/auth.json");
-                if force_complete && std::env::var("QUIXI_E2E_TEST").is_err() {
-                    if let Ok(raw) = fs::read_to_string(&hexis_auth) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(acc) = val.get("access").and_then(|v| v.as_str()) {
-                                let refr = val
-                                    .get("refresh")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                token_acquired = Some((
-                                    acc.to_string(),
-                                    refr,
-                                    "ChatGPT Plus/Pro (Codex OAuth)".to_string(),
-                                ));
-                            }
-                        }
-                    } else if let Ok(raw) = fs::read_to_string(&codex_auth) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(acc) =
-                                val.pointer("/tokens/access_token").and_then(|v| v.as_str())
-                            {
-                                let refr = val
-                                    .pointer("/tokens/refresh_token")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                token_acquired = Some((
-                                    acc.to_string(),
-                                    refr,
-                                    "ChatGPT Plus/Pro (Codex OAuth)".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if token_acquired.is_none() && force_complete && std::env::var("QUIXI_E2E_TEST").is_ok() {
-            let label = "ChatGPT Plus/Pro (Codex OAuth)";
-            token_acquired = Some((
-                format!("oauth_{}_{}", provider_id, Uuid::new_v4().simple()),
-                format!("refresh_{}", Uuid::new_v4().simple()),
-                label.to_string(),
-            ));
-        }
-
-        if let Some((access, refresh, account_label)) = token_acquired {
-            let discovered_codex_models = if provider_id == "openai" {
-                if let Some(ref http) = client {
-                    Self::fetch_codex_models(http, &access)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let mut st = self.state.write();
-            let mut selected_model = String::new();
-            if let Some(entry) = st.providers.iter_mut().find(|p| p.id == provider_id) {
-                entry.auth_mode = "oauth".to_string();
-                entry.oauth_access_token = access.clone();
-                entry.oauth_refresh_token = refresh;
-                entry.oauth_account_label = Some(account_label.clone());
-                entry.oauth_expires_ms = Some(now_ms + 3600 * 1000);
-                entry.api_key_masked = format!("OAuth · {}", account_label);
-                entry.configured = true;
-                entry.last_tested_ok = Some(true);
-
-                if !discovered_codex_models.is_empty() {
-                    for m_id in discovered_codex_models.iter().rev() {
-                        if !entry.models.iter().any(|m| &m.id == m_id) {
-                            entry.models.insert(
-                                0,
-                                Self::model(
-                                    m_id,
-                                    &format!("{} (Codex OAuth)", m_id),
-                                    entry.context_window,
-                                    true,
-                                    true,
-                                ),
-                            );
-                        }
-                    }
-                    if !discovered_codex_models.contains(&entry.selected_model) {
-                        entry.selected_model = discovered_codex_models[0].clone();
-                    }
-                } else if entry.selected_model == "gpt-5.3-codex" {
-                    entry.selected_model = "gpt-6.1-sol".to_string();
-                }
-
-                selected_model = entry.selected_model.clone();
-            }
-            st.active_provider = provider_id.to_string();
-            if !selected_model.is_empty() {
-                st.active_model = selected_model;
-            }
-            drop(st);
-            self.persist();
-            // Verify the token survived encryption and disk persistence without
-            // ever recording the token or a vault/filesystem error string.
-            let read_back_verified = self.oauth_token_saved(provider_id, &access);
-            self.oauth_diagnostic(provider_id, attempt, "credential_persistence", json!({
-                "outcome": if self.credential_load_failed { "skipped_load_failed" }
-                    else if self.credential_error.read().is_some() { "failed" }
-                    else if !read_back_verified { "read_back_failed" } else { "saved" },
-                "readBackVerified": read_back_verified,
-            }));
-            self.oauth_diagnostic(provider_id, attempt, "authorized", json!({
-                "tokenReceived": true, "apiAuthenticationVerified": false,
-            }));
-
-            return json!({
-                "status": "authorized",
-                "providerId": provider_id,
-                "accountLabel": account_label,
-                "state": self.get_public_state(),
-            });
-        }
-
-        self.oauth_diagnostic(provider_id, attempt, "poll_result", json!({"outcome": "pending"}));
-        json!({
-            "status": "pending",
-            "providerId": provider_id,
-        })
-    }
-
     fn oauth_token_saved(&self, provider_id: &str, access: &str) -> bool {
         fs::read(&self.config_path)
             .ok()

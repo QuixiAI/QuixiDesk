@@ -17,7 +17,7 @@ fn xai_device_flow_prefers_prefilled_link_and_scopes_cancellation() {
     let respond = |device, generation| {
         manager.accept_xai_device(device, endpoint.clone(), generation, oauth_now_ms(), false)
     };
-    let first = manager.begin_xai_oauth();
+    let first = manager.begin_device_oauth("xai");
     let prefilled = respond(device.clone(), first);
     assert_eq!(
         prefilled["verificationUrl"],
@@ -31,7 +31,7 @@ fn xai_device_flow_prefers_prefilled_link_and_scopes_cancellation() {
         .as_object_mut()
         .unwrap()
         .remove("verification_uri_complete");
-    let fallback = respond(device.clone(), manager.begin_xai_oauth());
+    let fallback = respond(device.clone(), manager.begin_device_oauth("xai"));
     assert_eq!(respond(device.clone(), first)["ok"], false);
     assert_eq!(fallback["verificationUrl"], device["verification_uri"]);
     assert_eq!(fallback["userCode"], "SECRET_CODE");
@@ -47,7 +47,7 @@ fn xai_device_flow_prefers_prefilled_link_and_scopes_cancellation() {
     assert_eq!(poll(&fallback["state"], true)["status"], "cancelled");
     assert!(!manager.pending_oauth.read().contains_key("xai"));
 
-    let expired = respond(device.clone(), manager.begin_xai_oauth());
+    let expired = respond(device.clone(), manager.begin_device_oauth("xai"));
     manager
         .pending_oauth
         .write()
@@ -57,7 +57,10 @@ fn xai_device_flow_prefers_prefilled_link_and_scopes_cancellation() {
     assert_eq!(poll(&expired["state"], false)["status"], "expired");
     assert!(!manager.pending_oauth.read().contains_key("xai"));
     device["verification_uri"] = json!("http://auth.example.test/device");
-    assert_eq!(respond(device, manager.begin_xai_oauth())["ok"], false);
+    assert_eq!(
+        respond(device, manager.begin_device_oauth("xai"))["ok"],
+        false
+    );
     assert!(!manager.pending_oauth.read().contains_key("xai"));
     fs::remove_dir_all(root).unwrap();
 }
@@ -80,11 +83,14 @@ fn xai_poll_distinguishes_waiting_from_retry_and_terminal_failures() {
     ] {
         let response = Some((reqwest::StatusCode::from_u16(http).unwrap(), body));
         assert_eq!(
-            XaiPoll::parse(response).reply().unwrap()["status"],
+            DevicePoll::parse(response).reply("Grok").unwrap()["status"],
             expected
         );
     }
-    assert_eq!(XaiPoll::parse(None).reply().unwrap()["status"], "retry");
+    assert_eq!(
+        DevicePoll::parse(None).reply("Grok").unwrap()["status"],
+        "retry"
+    );
 }
 
 #[test]
@@ -95,7 +101,8 @@ fn xai_cannot_report_authorized_if_credential_save_fails() {
         fs::remove_dir_all(&root).unwrap();
     }
     fs::write(&root, "not a directory").unwrap();
-    let result = manager.save_xai_oauth(42, "SECRET_ACCESS".into(), String::new(), 60_000);
+    let result =
+        manager.save_device_oauth("xai", 42, "SECRET_ACCESS".into(), String::new(), 60_000);
     assert_eq!(result["status"], "failed");
     let state = manager.state.read();
     assert!(
@@ -167,8 +174,12 @@ fn oauth_diagnostics_classify_responses_without_recording_secrets() {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
-        let result =
-            manager.oauth_json(42, "token_poll", client.get(url).bearer_auth("SECRET_AUTH"));
+        let result = manager.oauth_json(
+            "xai",
+            42,
+            "token_poll",
+            client.get(url).bearer_auth("SECRET_AUTH"),
+        );
         server.join().unwrap();
         let (actual_status, json) = result.unwrap();
         assert_eq!(actual_status.as_u16(), status);
@@ -194,7 +205,7 @@ fn oauth_diagnostics_classify_responses_without_recording_secrets() {
         .build()
         .unwrap();
     assert!(manager
-        .oauth_json(42, "token_poll", client.get(url))
+        .oauth_json("xai", 42, "token_poll", client.get(url))
         .is_none());
     let text = fs::read_to_string(root.join("logs/provider-diagnostics.jsonl")).unwrap();
     let row: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
@@ -260,12 +271,7 @@ fn oauth_authorization_logs_verified_persistence_not_api_validation() {
     manager.pending_oauth.write().insert(
         "xai".into(),
         PendingOAuthSession {
-            provider_id: "xai".into(),
-            pkce_verifier: "SECRET_PKCE".into(),
-            pkce_challenge: String::new(),
             state: "SECRET_STATE".into(),
-            authorize_url: String::new(),
-            verification_url: String::new(),
             user_code: "SECRET_USER_CODE".into(),
             device_id: "SECRET_DEVICE_CODE".into(),
             token_endpoint: url,
@@ -304,5 +310,160 @@ fn oauth_authorization_logs_verified_persistence_not_api_validation() {
         None
     );
     assert!(!manager.pending_oauth.read().contains_key("xai"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn oauth_loopback(
+    responses: Vec<(&'static str, u16, &'static str, &'static str)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        for (path, status, response, expected) in responses {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("Missing OAuth request to {path}: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(&format!("POST {path} ")));
+            let mut len = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; len];
+            reader.read_exact(&mut request).unwrap();
+            assert!(String::from_utf8(request).unwrap().contains(expected));
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    (url, server)
+}
+
+#[test]
+fn codex_device_auth_exchanges_approval_before_persisting() {
+    let root = std::env::temp_dir().join(format!("quixi-codex-device-{}", Uuid::new_v4()));
+    let manager = ProviderManager::new(&root);
+    let (server, worker) = oauth_loopback(vec![
+        ("/start", 200, r#"{"device_auth_id":"DEVICE","usercode":"REAL-CODE","interval":"7","expires_in":120}"#, OPENAI_CODEX_CLIENT_ID),
+        ("/poll", 403, "{}", "DEVICE"),
+        ("/poll", 404, "{}", "REAL-CODE"),
+        ("/poll", 200, r#"{"authorization_code":"APPROVAL","code_verifier":"VERIFIER"}"#, "DEVICE"),
+        ("/exchange", 200, r#"{"access_token":"ACCESS","refresh_token":"REFRESH"}"#, "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=APPROVAL&code_verifier=VERIFIER&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback"),
+    ]);
+    let start = manager.start_openai_oauth(
+        ProviderManager::oauth_client().as_ref(),
+        &format!("{server}/start"),
+    );
+    assert_eq!(start["userCode"], "REAL-CODE");
+    assert_eq!(
+        start["verificationUrl"],
+        OPENAI_CODEX_DEVICE_VERIFICATION_URL
+    );
+    assert_eq!(start["pollIntervalMs"], 7000);
+    assert_eq!(start["expiresInMs"], 120000);
+    manager
+        .pending_oauth
+        .write()
+        .get_mut("openai")
+        .unwrap()
+        .token_endpoint = format!("{server}/poll");
+    let request = json!({"providerId":"openai", "state":start["state"]});
+    for expected in ["pending", "pending", "authorized"] {
+        assert_eq!(
+            manager.poll_device_oauth(&request, &format!("{server}/exchange"))["status"],
+            expected
+        );
+    }
+    worker.join().unwrap();
+    assert!(manager.oauth_token_saved("openai", "ACCESS"));
+    assert!(!manager.oauth_token_saved("openai", "APPROVAL"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn codex_device_auth_rejects_incomplete_starts_and_failed_exchange() {
+    let root = std::env::temp_dir().join(format!("quixi-codex-failure-{}", Uuid::new_v4()));
+    let manager = ProviderManager::new(&root);
+    let (server, worker) = oauth_loopback(vec![
+        ("/start", 403, "{}", "client_id"),
+        ("/start", 200, r#"{"device_auth_id":"DEVICE"}"#, "client_id"),
+        (
+            "/start",
+            200,
+            r#"{"device_auth_id":"DEVICE","user_code":"REAL-CODE"}"#,
+            "client_id",
+        ),
+        (
+            "/poll",
+            200,
+            r#"{"authorization_code":"APPROVAL","code_verifier":"VERIFIER"}"#,
+            "DEVICE",
+        ),
+        (
+            "/exchange",
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            "code=APPROVAL",
+        ),
+    ]);
+    let start = || {
+        manager.start_openai_oauth(
+            ProviderManager::oauth_client().as_ref(),
+            &format!("{server}/start"),
+        )
+    };
+    for _ in 0..2 {
+        assert_eq!(start()["ok"], false);
+        assert!(!manager.pending_oauth.read().contains_key("openai"));
+    }
+    let attempt = start();
+    manager
+        .pending_oauth
+        .write()
+        .get_mut("openai")
+        .unwrap()
+        .token_endpoint = format!("{server}/poll");
+    let request = json!({"providerId":"openai", "state":attempt["state"]});
+    assert_eq!(
+        manager.poll_device_oauth(&request, &format!("{server}/exchange"))["status"],
+        "failed"
+    );
+    assert_eq!(
+        manager.complete_or_poll_oauth(&request)["status"],
+        "expired"
+    );
+    assert!(
+        !manager
+            .state
+            .read()
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .unwrap()
+            .configured
+    );
+    worker.join().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

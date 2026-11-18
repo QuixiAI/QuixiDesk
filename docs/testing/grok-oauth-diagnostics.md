@@ -65,3 +65,5 @@ sentinels to verify diagnostics don't echo request or response contents. They do
 not establish authentication against the live xAI service. The running desktop
 app must eventually load a build containing this change before a real sign-in
 attempt can produce these new records; do not restart it during active work.
+
+The same allowlisted diagnostics apply to ChatGPT device sign-in (`provider: openai`). ChatGPT first polls for approval (`token_poll`); HTTP 403/404 from that endpoint can mean approval is still pending. Approval then requires a successful `token_exchange` before `credential_persistence` and `authorized`. The authorization code and verifier are never logged or stored as credentials. Use **Test connection** separately to check model-catalog access.

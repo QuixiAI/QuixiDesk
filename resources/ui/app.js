@@ -5130,7 +5130,7 @@
     draw();
     dialog("Model providers", body, { wide: true });
   }
-  function grokSignIn(d, screen, setup, refresh) {
+  function deviceSignIn(d, screen, setup, providerId, account, refresh) {
     const status = el("p", { role: "status" });
     const fallback = el("div", {});
     const browserAction = el("div", {});
@@ -5138,7 +5138,7 @@
     let attempt;
 
     function cancel(state) {
-      if (state) void api(pollPath, { providerId: "xai", state, cancel: true }).catch(() => {});
+      if (state) void api(pollPath, { providerId, state, cancel: true }).catch(() => {});
     }
     function stop() {
       const a = attempt;
@@ -5153,7 +5153,7 @@
       stop();
       const a = (attempt = {});
       setup.hidden = true;
-      status.textContent = "Starting Grok sign-in…";
+      status.textContent = `Starting ${account} sign-in…`;
       fallback.replaceChildren();
       browserAction.replaceChildren();
       screen.replaceChildren(status, fallback, browserAction);
@@ -5170,7 +5170,7 @@
 
       try {
         const r = await api("/api/quixi/providers/oauth/start", {
-          providerId: "xai",
+          providerId,
           openBrowser: false,
         });
         if (!active(a)) {
@@ -5179,16 +5179,16 @@
         }
         a.state = r?.state;
         if (!r?.ok || !r.verificationUrl || !a.state) {
-          fail(r?.error || "Could not start Grok sign-in.");
+          fail(r?.error || `Could not start ${account} sign-in.`);
           return;
         }
         let interval = r.pollIntervalMs || 5000;
         let delay = interval;
         const deadline = Date.now() + (r.expiresInMs || 900000);
-        const waiting = "Finish signing in with xAI in your browser. QuixiDesk will detect approval automatically.";
+        const waiting = `Finish signing in with ${account} in your browser. QuixiDesk will detect approval automatically.`;
         status.textContent = waiting;
         if (r.userCode) {
-          fallback.replaceChildren(el("p", {}, "If prompted, enter this code: ", el("code", {}, r.userCode)));
+          fallback.replaceChildren(el("p", {}, providerId === "openai" ? "Enter this code in your browser: " : "If prompted, enter this code: ", el("code", {}, r.userCode)));
         }
         async function openSignInPage() {
           try {
@@ -5204,7 +5204,7 @@
         function schedule() {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
-            fail("Grok sign-in expired.");
+            fail(`${account} sign-in expired.`);
           } else {
             a.timer = setTimeout(poll, Math.min(delay, remaining, 2147483647));
           }
@@ -5213,12 +5213,12 @@
         async function poll() {
           if (!active(a)) return;
           if (Date.now() >= deadline) {
-            fail("Grok sign-in expired.");
+            fail(`${account} sign-in expired.`);
             return;
           }
           let v;
           try {
-            v = await api(pollPath, { providerId: "xai", state: a.state });
+            v = await api(pollPath, { providerId, state: a.state });
           } catch (_) {
             v = { status: "retry" };
           }
@@ -5226,15 +5226,15 @@
           switch (v?.status) {
             case "authorized":
               attempt = null;
-              status.textContent = "Grok connected.";
+              status.textContent = `${account} connected.`;
               fallback.replaceChildren();
               browserAction.replaceChildren();
               d.close();
-              toast("Grok connected.");
+              toast(`${account} connected.`);
               try {
                 await refresh();
               } catch (_) {
-                toast("Grok is connected, but the provider list could not refresh.", true);
+                toast(`${account} is connected, but the provider list could not refresh.`, true);
               }
               return;
             case "pending":
@@ -5248,14 +5248,14 @@
               delay = Math.max(interval, Math.min(delay * 2, 60000));
               break;
             default:
-              fail(v?.error || "Could not finish Grok sign-in.");
+              fail(v?.error || `Could not finish ${account} sign-in.`);
               return;
           }
           schedule();
         }
         schedule();
       } catch (_) {
-        fail("Could not start Grok sign-in. Try again.");
+        fail(`Could not start ${account} sign-in. Try again.`);
       }
     }
     return start;
@@ -5358,69 +5358,9 @@
         "primary",
       ),
     );
-    const grok = p.id === "xai" && (p.supportsOauth || p.supportsOAuth);
-    if (!grok && (p.supportsOauth || p.supportsOAuth)) {
-      const oauth = el("div", {});
-      content.append(
-        el("hr"),
-        button(
-          "Sign in with your account",
-          async () => {
-            try {
-              const r = await api("/api/quixi/providers/oauth/start", {
-                providerId: p.id,
-                openBrowser: false,
-              });
-              if (r.error) throw new Error(r.error);
-              const url = r.verificationUrl || r.authorizeUrl;
-              oauth.replaceChildren(
-                el(
-                  "p",
-                  {},
-                  "Complete sign-in in your browser, then check the connection.",
-                ),
-                r.userCode ? el("pre", {}, r.userCode) : null,
-                url
-                  ? el(
-                      "div",
-                      { class: "row" },
-                      button(
-                        "Open verification page",
-                        () => openExternal(url),
-                        "primary",
-                      ),
-                      button("Copy link", async () => {
-                        await copy(url);
-                        toast("Verification link copied.");
-                      }),
-                    )
-                  : null,
-                button("Check sign-in", async () => {
-                  const v = await api("/api/quixi/providers/oauth/poll", {
-                    providerId: p.id,
-                    forceComplete: true,
-                  });
-                  if (v.error) throw new Error(v.error);
-                  await loadProviders();
-                  await changed?.();
-                  if (
-                    state.providers.providers.find((x) => x.id === p.id)
-                      ?.configured
-                  ) {
-                    toast("Account connected.");
-                    d.close();
-                  } else toast("Sign-in is still pending.");
-                }),
-              );
-            } catch (e) {
-              error.textContent = e.message;
-            }
-          },
-          "quiet",
-        ),
-        oauth,
-      );
-    }
+    const account = p.supportsOauth || p.supportsOAuth
+      ? ({ xai: "xAI", openai: "ChatGPT" })[p.id]
+      : null;
     if (p.configured && ["custom", "openrouter"].includes(p.id))
       content.append(
         button(
@@ -5433,19 +5373,19 @@
         ),
       );
     content.append(error, actions);
-    const manual = grok ? el("details", {}, el("summary", {}, "Use an API key instead"), content) : null;
-    const screen = grok ? el("div", { hidden: true, tabindex: "-1" }) : null;
-    const setup = grok ? el("div", {},
-      el("p", {}, "Connect your xAI account to use Grok."),
-      button("Sign in with xAI", () => startGrok(), "primary"),
+    const manual = account ? el("details", {}, el("summary", {}, "Use an API key instead"), content) : null;
+    const screen = account ? el("div", { hidden: true, tabindex: "-1" }) : null;
+    const setup = account ? el("div", {},
+      el("p", {}, `Connect your ${account} account.`),
+      button(`Sign in with ${account}`, () => startDevice(), "primary"),
       manual,
     ) : null;
-    const d = dialog(p.name, grok ? el("div", {}, setup, screen) : content);
-    const startGrok = grok ? grokSignIn(d, screen, setup, async () => {
+    const d = dialog(p.name, account ? el("div", {}, setup, screen) : content);
+    const startDevice = account ? deviceSignIn(d, screen, setup, p.id, account, async () => {
       await loadProviders();
       await changed?.();
     }) : null;
-    if (grok) setup.querySelector("button").focus();
+    if (account) setup.querySelector("button").focus();
     d.addEventListener("close", () => {
       key.value = "";
     });

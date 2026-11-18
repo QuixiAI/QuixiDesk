@@ -84,8 +84,8 @@ async function fixture({
     providers: [
       {
         id: providerId,
-        name: providerId === "xai" ? "Grok" : "Custom endpoint",
-        supportsOauth: providerId === "xai",
+        name: ({ xai: "Grok", openai: "OpenAI" })[providerId] || "Custom endpoint",
+        supportsOauth: ["xai", "openai"].includes(providerId),
         configured: true,
         selectedModel: "fixture-model",
         baseUrl: "http://127.0.0.1:18775/v1",
@@ -829,10 +829,36 @@ test("gallery thumbnails are offline and cannot run artifact scripts", async () 
   }
 });
 
-async function grokEditor(f) {
+async function grokEditor(f, title = "Grok") {
   for (const label of ["Settings", "Providers", "Manage providers", "Configure"]) await f.click(label);
-  return f.w.document.querySelector('dialog[aria-label="Grok"]');
+  return f.w.document.querySelector(`dialog[aria-label="${title}"]`);
 }
+
+test("ChatGPT opens its device page, displays the real code, and polls automatically", async () => {
+  const url = "https://auth.openai.com/codex/device";
+  let polls = 0;
+  const f = await fixture({ providerId: "openai", grokOauth: {
+    start: body => {
+      assert.equal(body.providerId, "openai");
+      return { ok: true, state: "codex-attempt", userCode: "REAL-CODE", verificationUrl: url, pollIntervalMs: 100, expiresInMs: 5000 };
+    },
+    poll: body => {
+      assert.equal(body.providerId, "openai");
+      assert.equal(body.state, "codex-attempt");
+      return { status: ++polls === 1 ? "pending" : "authorized" };
+    },
+  }});
+  try {
+    const editor = await grokEditor(f, "OpenAI");
+    await f.click("Sign in with ChatGPT");
+    assert.equal(editor.querySelector("code").textContent, "REAL-CODE");
+    assert.ok(!editor.textContent.includes("Check sign-in"));
+    assert.deepEqual(f.calls.filter(c => c.route === "/__eipc__/open-external").map(c => c.body.url), [url]);
+    for (let i = 0; i < 25 && editor.open; i++) await wait();
+    assert.equal(editor.open, false);
+    assert.equal(polls, 2);
+  } finally { f.close(); }
+});
 
 test("Grok opens its prefilled page and closes only after automatic approval", async () => {
   const url = "https://example.invalid/device?code=prefilled";
