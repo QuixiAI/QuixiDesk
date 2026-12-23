@@ -5355,6 +5355,16 @@
       field("Endpoint", base),
       el("p", { class: "hint" }, "Models are loaded from the provider when you save. Choose a model in the chat dropdown; unadvertised models can also be added there."),
     );
+    if (p.id === "sybil") {
+      const link = (label, url) => button(label, async () => {
+        try { await openExternal(url); }
+        catch (e) { error.textContent = e.message; }
+      }, "quiet");
+      content.append(
+        link("Get a Sybil API key", "https://sybil.com/keys"),
+        link("Sybil pricing", "https://sybil.com/pricing"),
+      );
+    }
     if (p.id === "custom" || p.id === "deepseek") content.append(field("API format", format));
     const payload = () => {
       const apiKey = key.value.trim();

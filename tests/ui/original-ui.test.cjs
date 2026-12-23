@@ -85,7 +85,7 @@ async function fixture({
     providers: [
       {
         id: providerId,
-        name: ({ xai: "Grok", openai: "OpenAI" })[providerId] || "Custom endpoint",
+        name: ({ xai: "Grok", openai: "OpenAI", sybil: "Sybil" })[providerId] || "Custom endpoint",
         supportsOauth: ["xai", "openai"].includes(providerId),
         configured: true,
         selectedModel: "fixture-model",
@@ -983,7 +983,7 @@ test("Grok honors slow-down, stops at expiry, and offers a fresh start", async (
   } finally { f.close(); }
 });
 
-for (const providerId of ["custom", "openrouter"])
+for (const providerId of ["custom", "openrouter", "sybil"])
   test(`provider setup discovers all models without a Model ID: ${providerId}`, async () => {
     const catalogModels = Array.from({length:80}, (_,i) => `catalog/model-${String(i).padStart(2,"0")}`);
     const f = await fixture({providerId, catalogModels});
@@ -994,13 +994,19 @@ for (const providerId of ["custom", "openrouter"])
       await f.click("Configure");
       assert.equal(f.w.document.querySelector('[placeholder="Model ID"]'), null);
       assert.equal(f.w.document.querySelector('[aria-label="Model"]'), null);
-      if (providerId === "openrouter") f.w.document.querySelector('input[type="password"]').value = "fixture-key";
+      if (providerId === "sybil") {
+        await f.click("Get a Sybil API key");
+        await f.click("Sybil pricing");
+        assert.deepEqual(f.calls.filter(c => c.route === "/__eipc__/open-external").map(c => c.body.url),
+          ["https://sybil.com/keys", "https://sybil.com/pricing"]);
+      }
+      if (providerId !== "custom") f.w.document.querySelector('input[type="password"]').value = "fixture-key";
       await f.click("Save & use provider");
       const save = f.calls.find((c) => c.body?.refreshModels);
       assert.ok(save);
       assert.equal(save.body.selectedModel, undefined);
       assert.equal(save.body.refreshModels, true);
-      assert.equal(save.body.apiKey, providerId === "openrouter" ? "fixture-key" : undefined);
+      assert.equal(save.body.apiKey, providerId !== "custom" ? "fixture-key" : undefined);
       await f.click("Close dialog");
       await f.click("New task");
       await f.click("Choose model");
