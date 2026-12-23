@@ -110,6 +110,7 @@ Configure the endpoint and credentials, then save. QuixiDesk loads all models ad
 | :--- | :--- | :--- | :--- |
 | **Google Gemini** | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-pro`, `gemini-2.5-flash` |
 | **DeepSeek** | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1` | `deepseek-flash` (V4.1 Flash, 1M ctx, vision), `deepseek-v4-pro` |
+| **[Sybil](https://sybil.com/keys)** | `SYBIL_API_KEY` | `https://api.sybil.com/v1` | `zai-org/GLM-5.3-Flash`, `openai/gpt-oss-120b` |
 | **Groq** | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile`, `deepseek-r1-distill-llama-70b`, `qwen-qwq-32b` |
 | **Mistral AI** | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | `mistral-large-latest`, `codestral-latest` |
 | **Together AI** | `TOGETHER_API_KEY` | `https://api.together.xyz/v1` | `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `deepseek-ai/DeepSeek-R1` |
@@ -117,6 +118,8 @@ Configure the endpoint and credentials, then save. QuixiDesk loads all models ad
 | **Perplexity** | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai` | `sonar-pro`, `sonar-reasoning-pro`, `sonar` |
 | **Cohere** | `COHERE_API_KEY` | `https://api.cohere.com/compatibility/v1` | `command-a-03-2025`, `command-r-plus-08-2024` |
 | **Cerebras** | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | `llama-3.3-70b`, `qwen-3-32b` |
+
+For Sybil, open **Providers → Sybil → Configure**, paste a [Sybil API key](https://sybil.com/keys), and choose **Save & use provider**. Select a model in the chat picker. Check [Sybil pricing](https://sybil.com/pricing) before sending requests.
 
 ### Local Zero-Key Providers (Auto-Detected)
 | Provider | Default Local Endpoint | Example Models |

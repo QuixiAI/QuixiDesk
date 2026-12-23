@@ -315,13 +315,13 @@ impl ProviderManager {
         }
     }
 
-    /// Builds the full 19-entry provider catalog in the exact user-requested priority order:
+    /// Builds the provider catalog in the exact user-requested priority order:
     /// 1. OpenRouter
     /// 2. Custom Endpoint
     /// 3. OpenAI (OAuth + API Key)
     /// 4. Grok / xAI (OAuth + API Key)
     /// 5. Anthropic (API Key)
-    /// 6..19. Remaining HexisPro cloud & local providers
+    /// 6..20. Remaining cloud & local providers
     pub fn default_catalog() -> ProvidersStateFile {
         let providers = vec![
             // 1. OpenRouter (First on the list)
@@ -970,6 +970,36 @@ impl ProviderManager {
                 models: vec![
                     Self::model("gguf-model", "Loaded GGUF Model", 128_000, true, false),
                 ],
+                custom_models: vec![],
+                context_window: 128_000,
+                last_tested_ok: None,
+                last_latency_ms: None,
+            },
+            // 20. Sybil
+            ProviderEntry {
+                id: "sybil".to_string(),
+                name: "Sybil".to_string(),
+                subtitle: "Open models through the Sybil inference API".to_string(),
+                badge: "Open models".to_string(),
+                category: "cloud".to_string(),
+                priority_rank: 20,
+                supports_oauth: false,
+                oauth_label: None,
+                auth_mode: "api_key".to_string(),
+                api_format: "openai".to_string(),
+                base_url: "https://api.sybil.com/v1".to_string(),
+                api_key_masked: String::new(),
+                api_key_raw: String::new(),
+                oauth_access_token: String::new(),
+                oauth_refresh_token: String::new(),
+                oauth_account_label: None,
+                oauth_expires_ms: None,
+                key_placeholder: "Sybil API key".to_string(),
+                env_var: "SYBIL_API_KEY".to_string(),
+                docs_url: "https://sybil.com/keys".to_string(),
+                configured: false,
+                selected_model: String::new(),
+                models: vec![],
                 custom_models: vec![],
                 context_window: 128_000,
                 last_tested_ok: None,
@@ -1763,6 +1793,12 @@ impl ProviderManager {
             }
         }
 
+        if provider_id == "sybil" && ok {
+            message = format!(
+                "Sybil catalog reachable ({} models). Send a message to verify API key access.",
+                discovered_models.len()
+            );
+        }
         let latency_ms = start.elapsed().as_millis() as u64;
         self.oauth_diagnostic(
             provider_id,
@@ -2816,13 +2852,14 @@ impl ProviderManager {
         let mut st = self.state.write();
         let mut matched_provider_id: Option<String> = None;
 
-        // 1. Prefer a configured provider that owns this model
-        for p in st.providers.iter_mut().filter(|p| p.configured) {
-            if p.models.iter().any(|m| m.id == trimmed) || p.selected_model == trimmed {
-                p.selected_model = trimmed.to_string();
-                matched_provider_id = Some(p.id.clone());
-                break;
-            }
+        // Prefer the active provider when multiple catalogs contain the same model.
+        let active = st.active_provider.clone();
+        if let Some(p) = st.providers.iter_mut()
+            .filter(|p| p.configured && (p.selected_model == trimmed || p.models.iter().any(|m| m.id == trimmed)))
+            .min_by_key(|p| p.id != active)
+        {
+            p.selected_model = trimmed.to_string();
+            matched_provider_id = Some(p.id.clone());
         }
 
         // 2. If no configured provider matched, check if active_provider is configured (custom model)
@@ -3011,6 +3048,18 @@ impl ProviderManager {
         (config, state, active_model)
     }
 
+    // Sybil, OpenRouter and custom gateways can advertise identical model IDs.
+    // Prefer the selected gateway, then retain catalog order among other matches.
+    fn completion_provider<'a>(st: &'a ProvidersStateFile, model: &str) -> Option<&'a ProviderEntry> {
+        let mut configured = st.providers.iter().filter(|p| p.configured);
+        let active = configured.clone().find(|p| p.id == st.active_provider);
+        active.into_iter().chain(configured.clone()).find(|p| {
+            p.selected_model == model || p.models.iter().any(|m| {
+                m.id == model && Self::is_model_available_for_provider(p, m)
+            })
+        }).or(active).or_else(|| configured.next())
+    }
+
     /// Attempts a live completion against the active configured provider, returning `Some((reply, provider_name, model_id))`.
     pub fn try_live_completion(
         &self,
@@ -3061,22 +3110,7 @@ impl ProviderManager {
         let resolved_model = self.resolve_connected_model(model_override);
         let (provider_id, provider_name, mut model_id, base_url, api_format, auth_mode, mut credential) = {
             let st = self.state.read();
-            let entry = st
-                .providers
-                .iter()
-                .find(|p| {
-                    p.configured
-                        && (p.selected_model == resolved_model
-                            || p.models.iter().any(|m| {
-                                m.id == resolved_model && Self::is_model_available_for_provider(p, m)
-                            }))
-                })
-                .or_else(|| {
-                    st.providers
-                        .iter()
-                        .find(|p| p.id == st.active_provider && p.configured)
-                })
-                .or_else(|| st.providers.iter().find(|p| p.configured))?;
+            let entry = Self::completion_provider(&st, &resolved_model)?;
 
             let cred = if entry.auth_mode == "oauth" {
                 entry.oauth_access_token.clone()
@@ -3631,22 +3665,9 @@ impl ProviderManager {
             let st = self.state.read();
             let entry = if let Some(id) = provider_override {
                 st.providers.iter().find(|p|p.configured && p.id == id)?
-            } else { st
-                .providers
-                .iter()
-                .find(|p| {
-                    p.configured
-                        && (p.selected_model == resolved_model
-                            || p.models.iter().any(|m| {
-                                m.id == resolved_model && Self::is_model_available_for_provider(p, m)
-                            }))
-                })
-                .or_else(|| {
-                    st.providers
-                        .iter()
-                        .find(|p| p.id == st.active_provider && p.configured)
-                })
-                .or_else(|| st.providers.iter().find(|p| p.configured))? };
+            } else {
+                Self::completion_provider(&st, &resolved_model)?
+            };
 
             let cred = if entry.auth_mode == "oauth" {
                 entry.oauth_access_token.clone()
@@ -4600,6 +4621,70 @@ mod streaming_chunk_tests {
             }
         });
         (format!("http://127.0.0.1:{}/v1", port), handle)
+    }
+
+    #[test]
+    fn sybil_discovers_models_and_keeps_the_selected_gateway_for_tool_streams() {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = ProviderManager::new(&root.path().to_path_buf());
+        let catalog = ProviderManager::default_catalog();
+        let sybil = catalog.providers.iter().find(|p| p.id == "sybil").unwrap();
+        assert_eq!(sybil.base_url, "https://api.sybil.com/v1");
+        assert_eq!(sybil.api_format, "openai");
+        assert!(!sybil.configured);
+        assert!(manager.save_provider(&json!({"providerId":"sybil"}))["error"].is_string());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut headers = String::new();
+            let mut reader = BufReader::new(&conn);
+            while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+            assert!(headers.starts_with("GET /v1/models "));
+            assert!(headers.to_lowercase().contains("authorization: bearer fixture-key"));
+            let body = r#"{"data":[{"id":"openai/gpt-oss-120b"},{"id":"zai-org/GLM-5.3-Flash"}]}"#;
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let model = "openai/gpt-oss-120b";
+        let custom = manager.save_provider(&json!({
+            "providerId":"custom", "apiFormat":"openai", "baseUrl":"http://127.0.0.1:1/v1",
+            "selectedModel":model
+        }));
+        assert_eq!(custom["activeProvider"], "custom");
+        let saved = manager.save_provider(&json!({
+            "providerId":"sybil", "apiKey":"fixture-key", "baseUrl":url, "refreshModels":true
+        }));
+        assert_eq!(saved["modelDiscovery"]["ok"], true);
+        server.join().unwrap();
+        assert!(saved["modelDiscovery"]["message"].as_str().unwrap().contains("verify API key"));
+        assert_eq!(saved["activeModel"], model);
+        drop(manager);
+        let manager = ProviderManager::new(&root.path().to_path_buf());
+        manager.select_model(model);
+        assert_eq!(manager.get_public_state()["activeProvider"], "sybil");
+
+        let (endpoint, server) = fake_provider(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        manager.state.write().providers.iter_mut().find(|p| p.id == "sybil").unwrap().base_url = endpoint;
+        let mut text = String::new();
+        let turn = manager.complete_turn_with_tools_for_provider(
+            &[json!({"role":"user","content":"check"})],
+            &json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]),
+            Some(model), None,
+            |chunk| if let StreamChunk::Text(t) = chunk { text.push_str(&t) },
+        ).unwrap();
+        assert_eq!(turn.provider_name, "Sybil");
+        assert_eq!(turn.stream_error, None);
+        assert_eq!(text, "Checking");
+        assert_eq!(turn.tool_calls[0].name, "lookup");
+        server.join().unwrap();
     }
 
     fn manager_pointing_at(base_url: &str) -> (ProviderManager, PathBuf) {
